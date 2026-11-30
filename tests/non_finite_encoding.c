@@ -33,6 +33,7 @@
 #include <cmetrics/cmt_histogram.h>
 #include <cmetrics/cmt_encode_prometheus.h>
 #include <cmetrics/cmt_encode_prometheus_remote_write.h>
+#include <cmetrics/cmt_encode_text.h>
 
 #include <cfl/cfl_time.h>
 
@@ -186,6 +187,32 @@ void test_remote_write_bucket_bound_label(void)
     cmt_destroy(cmt);
 }
 
+/* The human readable format uses the same tokens as the exposition format */
+void test_text_tokens(void)
+{
+    cfl_sds_t buf;
+    struct cmt *cmt;
+
+    cmt = create_context_with_non_finite_gauges();
+    TEST_CHECK(cmt != NULL);
+
+    buf = cmt_encode_text_create(cmt);
+    TEST_CHECK(buf != NULL);
+
+    if (buf != NULL) {
+        TEST_CHECK(strstr(buf, "alpha = NaN") != NULL);
+        TEST_CHECK(strstr(buf, "bravo = +Inf") != NULL);
+        TEST_CHECK(strstr(buf, "charlie = -Inf") != NULL);
+        TEST_CHECK(strstr(buf, "delta = 1.5") != NULL);
+
+        assert_no_snprintf_tokens(buf);
+
+        cmt_encode_text_destroy(buf);
+    }
+
+    cmt_destroy(cmt);
+}
+
 #ifdef CMT_HAVE_PROMETHEUS_TEXT_DECODER
 /*
  * What we emit must read back as what we parsed: encode, decode and encode
@@ -233,6 +260,7 @@ void test_prometheus_round_trip(void)
 TEST_LIST = {
     {"prometheus_tokens", test_prometheus_tokens},
     {"remote_write_bucket_bound_label", test_remote_write_bucket_bound_label},
+    {"text_tokens", test_text_tokens},
 #ifdef CMT_HAVE_PROMETHEUS_TEXT_DECODER
     {"prometheus_round_trip", test_prometheus_round_trip},
 #endif
