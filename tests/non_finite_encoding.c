@@ -32,6 +32,7 @@
 #include <cmetrics/cmt_summary.h>
 #include <cmetrics/cmt_histogram.h>
 #include <cmetrics/cmt_encode_prometheus.h>
+#include <cmetrics/cmt_encode_influx.h>
 #include <cmetrics/cmt_encode_prometheus_remote_write.h>
 #include <cmetrics/cmt_encode_text.h>
 
@@ -118,6 +119,102 @@ void test_prometheus_tokens(void)
         assert_no_snprintf_tokens(buf);
 
         cmt_encode_prometheus_destroy(buf);
+    }
+
+    cmt_destroy(cmt);
+}
+
+/*
+ * Line protocol cannot express a non-finite float at all: influxd refuses the
+ * entire write request when one number does not parse. A scalar sample with no
+ * representation is left out, and so are the fields that would carry it, while
+ * the finite samples of the same context still reach the server.
+ */
+void test_influx_drops_unrepresentable_samples(void)
+{
+    cfl_sds_t buf;
+    struct cmt *cmt;
+
+    cmt = create_context_with_non_finite_gauges();
+    TEST_CHECK(cmt != NULL);
+
+    buf = cmt_encode_influx_create(cmt);
+    TEST_CHECK(buf != NULL);
+
+    if (buf != NULL) {
+        /* Only the finite sample is carried */
+        TEST_CHECK(strstr(buf, "delta=1.5") != NULL);
+        TEST_CHECK(strstr(buf, "alpha") == NULL);
+        TEST_CHECK(strstr(buf, "bravo") == NULL);
+        TEST_CHECK(strstr(buf, "charlie") == NULL);
+
+        assert_no_snprintf_tokens(buf);
+
+        cmt_encode_influx_destroy(buf);
+    }
+
+    cmt_destroy(cmt);
+}
+
+/*
+ * A histogram keeps its bucket counts when only the sum is non-finite, and a
+ * summary keeps its count when the quantiles and the sum are not finite: both
+ * still produce a point with at least one field.
+ */
+void test_influx_keeps_point_with_valid_fields(void)
+{
+    double quantiles[1];
+    double quantile_values[1];
+    cfl_sds_t buf;
+    struct cmt *cmt;
+    struct cmt_summary *summary;
+    struct cmt_histogram *histogram;
+    struct cmt_histogram_buckets *buckets;
+
+    cmt_initialize();
+
+    cmt = cmt_create();
+    TEST_CHECK(cmt != NULL);
+
+    /* Histogram: observing a NaN value poisons only the sum */
+    buckets = cmt_histogram_buckets_create(2, 1.0, 2.0);
+    TEST_CHECK(buckets != NULL);
+
+    histogram = cmt_histogram_create(cmt, "cmttest", "nf", "echo",
+                                     "sample echo", buckets, 0, NULL);
+    TEST_CHECK(histogram != NULL);
+
+    if (histogram != NULL) {
+        cmt_histogram_observe(histogram, NF_TIMESTAMP, NAN, 0, NULL);
+    }
+
+    /* Summary: quantile values and sum are both non-finite */
+    quantiles[0] = 0.5;
+    quantile_values[0] = NAN;
+
+    summary = cmt_summary_create(cmt, "cmttest", "nf", "foxtrot",
+                                 "sample foxtrot", 1, quantiles, 0, NULL);
+    TEST_CHECK(summary != NULL);
+
+    if (summary != NULL) {
+        cmt_summary_set_default(summary, NF_TIMESTAMP, quantile_values,
+                                NAN, 7, 0, NULL);
+    }
+
+    buf = cmt_encode_influx_create(cmt);
+    TEST_CHECK(buf != NULL);
+
+    if (buf != NULL) {
+        /* The bucket counts and the sample count are still written */
+        TEST_CHECK(strstr(buf, "1=") != NULL);
+        TEST_CHECK(strstr(buf, "count=1") != NULL);
+        TEST_CHECK(strstr(buf, "count=7") != NULL);
+
+        /* ...and no field carries a value that influxd cannot parse */
+        TEST_CHECK(strstr(buf, "sum=") == NULL);
+        assert_no_snprintf_tokens(buf);
+
+        cmt_encode_influx_destroy(buf);
     }
 
     cmt_destroy(cmt);
@@ -259,6 +356,8 @@ void test_prometheus_round_trip(void)
 
 TEST_LIST = {
     {"prometheus_tokens", test_prometheus_tokens},
+    {"influx_drops_unrepresentable_samples", test_influx_drops_unrepresentable_samples},
+    {"influx_keeps_point_with_valid_fields", test_influx_keeps_point_with_valid_fields},
     {"remote_write_bucket_bound_label", test_remote_write_bucket_bound_label},
     {"text_tokens", test_text_tokens},
 #ifdef CMT_HAVE_PROMETHEUS_TEXT_DECODER
