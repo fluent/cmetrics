@@ -32,7 +32,9 @@
 #include <cmetrics/cmt_summary.h>
 #include <cmetrics/cmt_histogram.h>
 #include <cmetrics/cmt_encode_prometheus.h>
+#include <cmetrics/cmt_encode_prometheus_remote_write.h>
 
+#include <cfl/cfl_time.h>
 
 #ifdef CMT_HAVE_PROMETHEUS_TEXT_DECODER
 #include <cmetrics/cmt_decode_prometheus.h>
@@ -120,6 +122,70 @@ void test_prometheus_tokens(void)
     cmt_destroy(cmt);
 }
 
+static int buffer_contains(const char *buf, size_t buf_len, const char *needle)
+{
+    size_t i;
+    size_t needle_len = strlen(needle);
+
+    if (buf == NULL || buf_len < needle_len) {
+        return 0;
+    }
+
+    for (i = 0; i + needle_len <= buf_len; i++) {
+        if (memcmp(buf + i, needle, needle_len) == 0) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/*
+ * Remote write carries bucket bounds as label values, so they follow the
+ * exposition spelling even though the sample value itself is a protobuf double.
+ */
+void test_remote_write_bucket_bound_label(void)
+{
+    uint64_t now;
+    cfl_sds_t buf;
+    struct cmt *cmt;
+    struct cmt_histogram *histogram;
+    struct cmt_histogram_buckets *buckets;
+
+    cmt_initialize();
+
+    cmt = cmt_create();
+    TEST_CHECK(cmt != NULL);
+
+    buckets = cmt_histogram_buckets_create(2, 1.0, NAN);
+    TEST_CHECK(buckets != NULL);
+
+    histogram = cmt_histogram_create(cmt, "cmttest", "nf", "lima",
+                                     "sample lima", buckets, 0, NULL);
+    TEST_CHECK(histogram != NULL);
+
+    /*
+     * Remote write drops samples older than its staleness cutoff, so this case
+     * needs a current timestamp rather than the one used by the other cases.
+     */
+    now = cfl_time_now();
+
+    if (histogram != NULL) {
+        cmt_histogram_observe(histogram, now, 0.5, 0, NULL);
+    }
+
+    buf = cmt_encode_prometheus_remote_write_create(cmt);
+    TEST_CHECK(buf != NULL);
+
+    if (buf != NULL) {
+        TEST_CHECK(buffer_contains(buf, cfl_sds_len(buf), "NaN") == 1);
+        TEST_CHECK(buffer_contains(buf, cfl_sds_len(buf), "nan") == 0);
+        cmt_encode_prometheus_remote_write_destroy(buf);
+    }
+
+    cmt_destroy(cmt);
+}
+
 #ifdef CMT_HAVE_PROMETHEUS_TEXT_DECODER
 /*
  * What we emit must read back as what we parsed: encode, decode and encode
@@ -166,6 +232,7 @@ void test_prometheus_round_trip(void)
 
 TEST_LIST = {
     {"prometheus_tokens", test_prometheus_tokens},
+    {"remote_write_bucket_bound_label", test_remote_write_bucket_bound_label},
 #ifdef CMT_HAVE_PROMETHEUS_TEXT_DECODER
     {"prometheus_round_trip", test_prometheus_round_trip},
 #endif
