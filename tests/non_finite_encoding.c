@@ -33,6 +33,7 @@
 #include <cmetrics/cmt_histogram.h>
 #include <cmetrics/cmt_encode_prometheus.h>
 #include <cmetrics/cmt_encode_influx.h>
+#include <cmetrics/cmt_encode_splunk_hec.h>
 #include <cmetrics/cmt_encode_prometheus_remote_write.h>
 #include <cmetrics/cmt_encode_text.h>
 
@@ -119,6 +120,36 @@ void test_prometheus_tokens(void)
         assert_no_snprintf_tokens(buf);
 
         cmt_encode_prometheus_destroy(buf);
+    }
+
+    cmt_destroy(cmt);
+}
+
+/*
+ * JSON has no number token for a non-finite double: a bare nan/inf makes the
+ * whole event unparseable, so HEC rejects it. The values go out as quoted names
+ * and every other metric in the payload survives.
+ */
+void test_splunk_hec_quotes_names(void)
+{
+    cfl_sds_t buf;
+    struct cmt *cmt;
+
+    cmt = create_context_with_non_finite_gauges();
+    TEST_CHECK(cmt != NULL);
+
+    buf = cmt_encode_splunk_hec_create(cmt, "localhost", NULL, NULL, NULL);
+    TEST_CHECK(buf != NULL);
+
+    if (buf != NULL) {
+        TEST_CHECK(strstr(buf, "\"NaN\"") != NULL);
+        TEST_CHECK(strstr(buf, "\"Infinity\"") != NULL);
+        TEST_CHECK(strstr(buf, "\"-Infinity\"") != NULL);
+        TEST_CHECK(strstr(buf, "1.5") != NULL);
+
+        assert_no_snprintf_tokens(buf);
+
+        cmt_encode_splunk_hec_destroy(buf);
     }
 
     cmt_destroy(cmt);
@@ -215,6 +246,130 @@ void test_influx_keeps_point_with_valid_fields(void)
         assert_no_snprintf_tokens(buf);
 
         cmt_encode_influx_destroy(buf);
+    }
+
+    cmt_destroy(cmt);
+}
+
+/*
+ * A summary sum is a double: it must reach HEC with its fractional part and
+ * sign intact. It used to be funnelled through a uint64_t, which truncated
+ * every value and turned a negative or non-finite sum into garbage.
+ */
+void test_splunk_hec_keeps_summary_sum_precision(void)
+{
+    double quantiles[1];
+    double quantile_values[1];
+    cfl_sds_t buf;
+    struct cmt *cmt;
+    struct cmt_summary *summary;
+
+    cmt_initialize();
+
+    quantiles[0] = 0.5;
+    quantile_values[0] = 3.25;
+
+    /* Positive fractional sum */
+    cmt = cmt_create();
+    TEST_CHECK(cmt != NULL);
+
+    summary = cmt_summary_create(cmt, "cmttest", "nf", "golf",
+                                 "sample golf", 1, quantiles, 0, NULL);
+    TEST_CHECK(summary != NULL);
+
+    if (summary != NULL) {
+        cmt_summary_set_default(summary, NF_TIMESTAMP, quantile_values, 45.9, 7, 0, NULL);
+    }
+
+    buf = cmt_encode_splunk_hec_create(cmt, "localhost", NULL, NULL, NULL);
+    TEST_CHECK(buf != NULL);
+
+    if (buf != NULL) {
+        TEST_CHECK(strstr(buf, "45.9") != NULL);
+        TEST_CHECK(strstr(buf, "45.0") == NULL);
+        cmt_encode_splunk_hec_destroy(buf);
+    }
+
+    cmt_destroy(cmt);
+
+    /* Negative sum */
+    cmt = cmt_create();
+    TEST_CHECK(cmt != NULL);
+
+    summary = cmt_summary_create(cmt, "cmttest", "nf", "hotel",
+                                 "sample hotel", 1, quantiles, 0, NULL);
+    TEST_CHECK(summary != NULL);
+
+    if (summary != NULL) {
+        cmt_summary_set_default(summary, NF_TIMESTAMP, quantile_values, -12.5, 3, 0, NULL);
+    }
+
+    buf = cmt_encode_splunk_hec_create(cmt, "localhost", NULL, NULL, NULL);
+    TEST_CHECK(buf != NULL);
+
+    if (buf != NULL) {
+        TEST_CHECK(strstr(buf, "-12.5") != NULL);
+        cmt_encode_splunk_hec_destroy(buf);
+    }
+
+    cmt_destroy(cmt);
+}
+
+/*
+ * JSON numbers must read back as what was recorded. "%g" kept six significant
+ * digits, so a byte counter lost its tail, and appending ".0" to a value that
+ * %g rendered in scientific notation produced "1e-07.0", which is not a number
+ * at all and made the whole event unparseable.
+ */
+void test_splunk_hec_number_precision(void)
+{
+    cfl_sds_t buf;
+    struct cmt *cmt;
+    struct cmt_gauge *gauge;
+
+    /* Value with more than six significant digits */
+    cmt_initialize();
+
+    cmt = cmt_create();
+    TEST_CHECK(cmt != NULL);
+
+    gauge = cmt_gauge_create(cmt, "cmttest", "nf", "india", "sample india", 0, NULL);
+    TEST_CHECK(gauge != NULL);
+
+    if (gauge != NULL) {
+        cmt_gauge_set(gauge, NF_TIMESTAMP, 1234567890.0, 0, NULL);
+    }
+
+    buf = cmt_encode_splunk_hec_create(cmt, "localhost", NULL, NULL, NULL);
+    TEST_CHECK(buf != NULL);
+
+    if (buf != NULL) {
+        TEST_CHECK(strstr(buf, "nf.india\":1234567890.0}") != NULL);
+        TEST_CHECK(strstr(buf, "1.234568e+09") == NULL);
+        cmt_encode_splunk_hec_destroy(buf);
+    }
+
+    cmt_destroy(cmt);
+
+    /* Small value: %g switches to scientific notation below 1e-4 */
+    cmt = cmt_create();
+    TEST_CHECK(cmt != NULL);
+
+    gauge = cmt_gauge_create(cmt, "cmttest", "nf", "juliet", "sample juliet", 0, NULL);
+    TEST_CHECK(gauge != NULL);
+
+    if (gauge != NULL) {
+        cmt_gauge_set(gauge, NF_TIMESTAMP, 1e-7, 0, NULL);
+    }
+
+    buf = cmt_encode_splunk_hec_create(cmt, "localhost", NULL, NULL, NULL);
+    TEST_CHECK(buf != NULL);
+
+    if (buf != NULL) {
+        /* No ".0" glued onto an exponential form: that is not a JSON number */
+        TEST_CHECK(strstr(buf, "e-07.0") == NULL);
+        TEST_CHECK(strstr(buf, "9.9999999999999995e-08}") != NULL);
+        cmt_encode_splunk_hec_destroy(buf);
     }
 
     cmt_destroy(cmt);
@@ -356,8 +511,11 @@ void test_prometheus_round_trip(void)
 
 TEST_LIST = {
     {"prometheus_tokens", test_prometheus_tokens},
+    {"splunk_hec_quotes_names", test_splunk_hec_quotes_names},
     {"influx_drops_unrepresentable_samples", test_influx_drops_unrepresentable_samples},
     {"influx_keeps_point_with_valid_fields", test_influx_keeps_point_with_valid_fields},
+    {"splunk_hec_keeps_summary_sum_precision", test_splunk_hec_keeps_summary_sum_precision},
+    {"splunk_hec_number_precision", test_splunk_hec_number_precision},
     {"remote_write_bucket_bound_label", test_remote_write_bucket_bound_label},
     {"text_tokens", test_text_tokens},
 #ifdef CMT_HAVE_PROMETHEUS_TEXT_DECODER
