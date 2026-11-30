@@ -19,6 +19,7 @@ set(UNIT_TESTS_FILES
   msgpack_abi.c
   msgpack_temporality.c
   format_conversion.c
+  non_finite_encoding.c
   expire.c
   otlp_pipeline.c
   msgpack_compat.c
