@@ -273,6 +273,34 @@ void test_prometheus_remote_write()
     cfl_sds_destroy(payload);
 }
 
+static void test_remote_write_unpack_budget(void)
+{
+    struct cmt *context = NULL;
+    cfl_sds_t payload;
+    int ret;
+
+    /* An empty WriteRequest needs exactly one allocation. */
+    ret = cmt_decode_prometheus_remote_write_create_with_budget(
+              &context, "", 0, sizeof(Prometheus__WriteRequest) - 1);
+    TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED);
+    TEST_CHECK(context == NULL);
+
+    ret = cmt_decode_prometheus_remote_write_create_with_budget(
+              &context, "", 0, sizeof(Prometheus__WriteRequest));
+    TEST_ASSERT(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS);
+    cmt_decode_prometheus_remote_write_destroy(context);
+    context = NULL;
+
+    payload = generate_remote_write_payload("zone", "west");
+    TEST_ASSERT(payload != NULL);
+    ret = cmt_decode_prometheus_remote_write_create_with_budget(
+              &context, payload, cfl_sds_len(payload),
+              sizeof(Prometheus__WriteRequest) + sizeof(void *) + sizeof(Prometheus__TimeSeries));
+    TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED);
+    TEST_CHECK(context == NULL);
+    cfl_sds_destroy(payload);
+}
+
 void test_prometheus_remote_write_missing_label_name_rejected()
 {
     int ret;
@@ -663,6 +691,7 @@ void test_statsd_malformed_lines()
 }
 
 TEST_LIST = {
+    {"remote_write_unpack_budget", test_remote_write_unpack_budget},
     {"prometheus_remote_write", test_prometheus_remote_write},
     {"prometheus_remote_write_missing_label_name_rejected", test_prometheus_remote_write_missing_label_name_rejected},
     {"prometheus_remote_write_missing_label_value_no_crash", test_prometheus_remote_write_missing_label_value_no_crash},

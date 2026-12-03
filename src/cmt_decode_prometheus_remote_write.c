@@ -29,20 +29,29 @@
 #include <stdint.h>
 #include <limits.h>
 
-static void *__cmt_allocator_alloc(void *data, size_t size) {
-    return malloc(size);
-}
-static void __cmt_allocator_free(void *data, void *ptr) {
-    free(ptr);
-}
-
-static ProtobufCAllocator __cmt_allocator = {
-  .alloc = __cmt_allocator_alloc,
-  .free = __cmt_allocator_free,
-  .allocator_data = NULL
+struct unpack_budget {
+    size_t remaining;
+    int exceeded;
 };
 
-#define cmt_system_allocator __cmt_allocator
+static void *budget_alloc(void *data, size_t size)
+{
+    struct unpack_budget *budget = data;
+
+    if (size > budget->remaining) {
+        budget->exceeded = 1;
+        return NULL;
+    }
+
+    budget->remaining -= size;
+    return malloc(size);
+}
+
+static void budget_free(void *data, void *ptr)
+{
+    (void) data;
+    free(ptr);
+}
 
 static char *cmt_metric_name_from_labels(Prometheus__TimeSeries *ts)
 {
@@ -865,7 +874,17 @@ static int decode_metrics_entry(struct cmt *cmt,
 
 int cmt_decode_prometheus_remote_write_create(struct cmt **out_cmt, char *in_buf, size_t in_size)
 {
-    int                       result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_INVALID_ARGUMENT_ERROR;
+    return cmt_decode_prometheus_remote_write_create_with_budget(
+               out_cmt, in_buf, in_size, CMT_DECODE_PROMETHEUS_REMOTE_WRITE_DEFAULT_BUDGET);
+}
+
+int cmt_decode_prometheus_remote_write_create_with_budget(struct cmt **out_cmt,
+                                                         char *in_buf, size_t in_size,
+                                                         size_t budget)
+{
+    struct unpack_budget      state = {budget, 0};
+    ProtobufCAllocator        allocator = {budget_alloc, budget_free, &state};
+    int                       result;
     Prometheus__WriteRequest *write  = NULL;
     struct cmt               *cmt    = NULL;
 
@@ -875,25 +894,27 @@ int cmt_decode_prometheus_remote_write_create(struct cmt **out_cmt, char *in_buf
         return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR;
     }
 
-    write = prometheus__write_request__unpack(&cmt_system_allocator,
+    write = prometheus__write_request__unpack(&allocator,
                                               in_size,
                                               (uint8_t *) in_buf);
     if (write == NULL) {
-        result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_UNPACK_ERROR;
         cmt_destroy(cmt);
-        return result;
+        if (state.exceeded) {
+            return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED;
+        }
+        return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_UNPACK_ERROR;
     }
 
     result = decode_metrics_entry(cmt, write);
     if (result != CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS) {
         cmt_destroy(cmt);
-        prometheus__write_request__free_unpacked(write, &cmt_system_allocator);
+        prometheus__write_request__free_unpacked(write, &allocator);
         result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_DECODE_ERROR;
 
         return result;
     }
 
-    prometheus__write_request__free_unpacked(write, &cmt_system_allocator);
+    prometheus__write_request__free_unpacked(write, &allocator);
 
     *out_cmt = cmt;
 
