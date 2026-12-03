@@ -737,7 +737,61 @@ void test_statsd_malformed_lines()
     }
 }
 
+struct batch_counts {
+    int batches;
+    int finals;
+    int gauges;
+    int counters;
+};
+
+static int count_batch(struct cmt *batch, int final, void *data)
+{
+    struct batch_counts *counts = data;
+
+    counts->batches++;
+    counts->finals += final;
+    counts->gauges += cfl_list_size(&batch->gauges);
+    counts->counters += cfl_list_size(&batch->counters);
+    cmt_destroy(batch);
+    return 0;
+}
+
+static void test_remote_write_batches(void)
+{
+    struct batch_counts counts = {0};
+    cfl_sds_t payload;
+    uint8_t *body;
+    size_t size;
+    size_t i;
+    int ret;
+
+    payload = generate_remote_write_out_of_order_metadata_payload();
+    TEST_ASSERT(payload != NULL);
+    size = cfl_sds_len(payload);
+    body = malloc(size * 8);
+    TEST_ASSERT(body != NULL);
+    for (i = 0; i < 8; i++) {
+        memcpy(body + i * size, payload, size);
+    }
+    ret = cmt_decode_prometheus_remote_write_batches(body, size * 8, 6144, 131072,
+                                                     count_batch, &counts);
+    TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS);
+    TEST_CHECK(counts.finals == 1);
+    TEST_CHECK(counts.batches >= 3);
+    TEST_CHECK(counts.gauges == 8);
+    TEST_CHECK(counts.counters == 8);
+
+    memset(&counts, 0, sizeof(counts));
+    ret = cmt_decode_prometheus_remote_write_batches(body, size * 8, 6144, 6144,
+                                                     count_batch, &counts);
+    TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED);
+    TEST_CHECK(counts.finals == 0);
+    free(body);
+    cfl_sds_destroy(payload);
+}
+
 TEST_LIST = {
+    {"remote_write_batches", test_remote_write_batches},
     {"remote_write_model_budget", test_remote_write_model_budget},
     {"remote_write_unpack_budget", test_remote_write_unpack_budget},
     {"prometheus_remote_write", test_prometheus_remote_write},

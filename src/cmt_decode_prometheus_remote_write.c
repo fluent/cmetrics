@@ -1002,6 +1002,234 @@ static int decode_request(struct cmt *cmt, Prometheus__WriteRequest *write,
     return result;
 }
 
+/* Only the WriteRequest envelope is scanned here. Generated protobuf-c
+ * decoders validate the contents of individual series and metadata fields.
+ */
+struct wire_field {
+    unsigned number;
+    const uint8_t *data;
+    size_t size;
+};
+
+static int read_varint(const uint8_t **pos, const uint8_t *end, uint64_t *out)
+{
+    unsigned shift;
+    uint8_t byte;
+    uint64_t value = 0;
+
+    for (shift = 0; shift < 64 && *pos < end; shift += 7) {
+        byte = *(*pos)++;
+        if (shift == 63 && byte > 1) {
+            return -1;
+        }
+        value |= (uint64_t) (byte & 127) << shift;
+        if (!(byte & 128)) {
+            *out = value;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int next_field(const uint8_t **pos, const uint8_t *end, struct wire_field *field)
+{
+    uint64_t key;
+    uint64_t size;
+    uint64_t value;
+
+    if (read_varint(pos, end, &key) || key < 8 || key > UINT32_MAX) {
+        return -1;
+    }
+    field->number = (unsigned) (key >> 3);
+    if ((field->number == 1 || field->number == 3) && (key & 7) != 2) {
+        return -1;
+    }
+    switch (key & 7) {
+    case 0:
+        if (read_varint(pos, end, &value)) {
+            return -1;
+        }
+        size = 0;
+        break;
+    case 1:
+        size = 8;
+        break;
+    case 2:
+        if (read_varint(pos, end, &size)) {
+            return -1;
+        }
+        break;
+    case 5:
+        size = 4;
+        break;
+    default:
+        return -1;
+    }
+    if (size > (size_t) (end - *pos)) {
+        return -1;
+    }
+    field->data = *pos;
+    field->size = (size_t) size;
+    *pos += field->size;
+    return 0;
+}
+
+static int decode_one_series(struct cmt *cmt, struct wire_field *field,
+                             struct decode_budget *budget, Prometheus__WriteRequest *write,
+                             struct metadata_entry *entries, size_t count)
+{
+    ProtobufCAllocator allocator = {budget_alloc, budget_free, budget};
+    Prometheus__TimeSeries *series;
+    int result;
+
+    series = prometheus__time_series__unpack(&allocator, field->size, field->data);
+    if (series == NULL) {
+        return budget->exceeded ? CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED :
+                                  CMT_DECODE_PROMETHEUS_REMOTE_WRITE_UNPACK_ERROR;
+    }
+    write->n_timeseries = 1;
+    write->timeseries = &series;
+    result = decode_metrics_entry(cmt, write, budget, entries, count);
+    write->timeseries = NULL;
+    prometheus__time_series__free_unpacked(series, &allocator);
+    return result;
+}
+
+int cmt_decode_prometheus_remote_write_batches(const uint8_t *data, size_t size,
+                                               size_t batch_budget, size_t request_budget,
+                                               cmt_remote_write_batch_callback callback,
+                                               void *user_data)
+{
+    Prometheus__WriteRequest write = PROMETHEUS__WRITE_REQUEST__INIT;
+    struct decode_budget budget = {batch_budget, 0};
+    ProtobufCAllocator allocator = {budget_alloc, budget_free, &budget};
+    struct metadata_entry *entries = NULL;
+    Prometheus__MetricMetadata *metadata;
+    struct cmt *batch = NULL;
+    struct wire_field field;
+    const uint8_t *end;
+    const uint8_t *pos;
+    size_t metadata_count = 0;
+    size_t entry_count = 0;
+    size_t available;
+    size_t remaining;
+    size_t before;
+    size_t i;
+    int has_series = 0;
+    int result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_UNPACK_ERROR;
+
+    if (data == NULL || callback == NULL || size > PTRDIFF_MAX ||
+        batch_budget == 0 || request_budget < batch_budget) {
+        return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_INVALID_ARGUMENT_ERROR;
+    }
+    end = data + size;
+    pos = data;
+    while (pos < end) {
+        if (next_field(&pos, end, &field)) {
+            goto done;
+        }
+        if (field.number == 3) {
+            metadata_count++;
+        }
+    }
+
+    /* Metadata can follow the series that reference it. Keep one shared
+     * index and deduct its cost from every batch's available space.
+     */
+    if (metadata_count > 0) {
+        if (!reserve_bytes(&budget, metadata_count, sizeof(*entries) + sizeof(*write.metadata))) {
+            result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED;
+            goto done;
+        }
+        entries = malloc(metadata_count * sizeof(*entries));
+        write.metadata = malloc(metadata_count * sizeof(*write.metadata));
+        if (entries == NULL || write.metadata == NULL) {
+            result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR;
+            goto done;
+        }
+        pos = data;
+        while (pos < end) {
+            if (next_field(&pos, end, &field)) {
+                goto done;
+            }
+            if (field.number != 3) {
+                continue;
+            }
+            metadata = prometheus__metric_metadata__unpack(&allocator, field.size, field.data);
+            if (metadata == NULL) {
+                if (budget.exceeded) {
+                    result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED;
+                }
+                goto done;
+            }
+            if (metadata->metric_family_name != NULL) {
+                entries[entry_count].name = metadata->metric_family_name;
+                entries[entry_count++].position = write.n_metadata;
+            }
+            write.metadata[write.n_metadata++] = metadata;
+        }
+        qsort(entries, entry_count, sizeof(*entries), compare_metadata);
+    }
+
+    available = budget.remaining;
+    remaining = request_budget - (batch_budget - available);
+    batch = cmt_create();
+    if (batch == NULL) {
+        result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR;
+        goto done;
+    }
+    pos = data;
+    while (pos < end) {
+        if (next_field(&pos, end, &field)) {
+            result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_UNPACK_ERROR;
+            goto done;
+        }
+        if (field.number != 1) {
+            continue;
+        }
+        for (;;) {
+            before = budget.remaining;
+            result = decode_one_series(batch, &field, &budget, &write, entries, entry_count);
+            remaining -= before - budget.remaining;
+            if (result == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS) {
+                has_series = 1;
+                break;
+            }
+            if (result != CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED ||
+                !has_series || remaining <= budget.remaining) {
+                goto done;
+            }
+            if (callback(batch, 0, user_data) != 0) {
+                batch = NULL;
+                result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BATCH_ERROR;
+                goto done;
+            }
+            batch = cmt_create();
+            if (batch == NULL) {
+                result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_ALLOCATION_ERROR;
+                goto done;
+            }
+            budget.remaining = remaining < available ? remaining : available;
+            budget.exceeded = 0;
+            has_series = 0;
+        }
+    }
+    result = callback(batch, 1, user_data) == 0 ? CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS :
+                                                  CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BATCH_ERROR;
+    batch = NULL;
+
+done:
+    if (batch != NULL) {
+        cmt_destroy(batch);
+    }
+    for (i = 0; i < write.n_metadata; i++) {
+        prometheus__metric_metadata__free_unpacked(write.metadata[i], &allocator);
+    }
+    free(write.metadata);
+    free(entries);
+    return result;
+}
+
 int cmt_decode_prometheus_remote_write_create(struct cmt **out_cmt, char *in_buf, size_t in_size)
 {
     return cmt_decode_prometheus_remote_write_create_with_budget(
