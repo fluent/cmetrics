@@ -36,7 +36,10 @@
 #define CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED         8
 #define CMT_DECODE_PROMETHEUS_REMOTE_WRITE_DEFAULT_BUDGET          64000000
 
-/* Limit cumulative bytes requested by protobuf-c while unpacking one request. */
+/* Per-request budget for protobuf unpack allocations and conservative reservations
+ * for metric families, labels, samples and histogram buckets. Excludes the input
+ * buffer, fixed context setup and allocator overhead. Exhaustion yields no model.
+ */
 int cmt_decode_prometheus_remote_write_create_with_budget(struct cmt **out_cmt,
                                                          char *in_buf, size_t in_size,
                                                          size_t budget);

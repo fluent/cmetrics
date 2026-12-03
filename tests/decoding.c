@@ -89,13 +89,14 @@ static cfl_sds_t generate_remote_write_out_of_order_metadata_payload()
 {
     Prometheus__WriteRequest request;
     Prometheus__MetricMetadata metadata;
+    Prometheus__MetricMetadata duplicate;
     Prometheus__TimeSeries gauge_series;
     Prometheus__TimeSeries counter_series;
     Prometheus__Label gauge_name_label;
     Prometheus__Label counter_name_label;
     Prometheus__Sample gauge_sample;
     Prometheus__Sample counter_sample;
-    Prometheus__MetricMetadata *metadata_list[1];
+    Prometheus__MetricMetadata *metadata_list[2];
     Prometheus__TimeSeries *time_series_list[2];
     Prometheus__Label *gauge_label_list[1];
     Prometheus__Label *counter_label_list[1];
@@ -118,7 +119,11 @@ static cfl_sds_t generate_remote_write_out_of_order_metadata_payload()
     metadata.metric_family_name = "rw_counter";
     metadata.help = "remote write counter";
     metadata_list[0] = &metadata;
-    request.n_metadata = 1;
+    /* Duplicate names retain the first metadata entry in wire order. */
+    duplicate = metadata;
+    duplicate.type = PROMETHEUS__METRIC_METADATA__METRIC_TYPE__GAUGE;
+    metadata_list[1] = &duplicate;
+    request.n_metadata = 2;
     request.metadata = metadata_list;
 
     gauge_name_label.name = "__name__";
@@ -298,6 +303,48 @@ static void test_remote_write_unpack_budget(void)
               sizeof(Prometheus__WriteRequest) + sizeof(void *) + sizeof(Prometheus__TimeSeries));
     TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED);
     TEST_CHECK(context == NULL);
+    cfl_sds_destroy(payload);
+}
+
+static void *count_unpack_bytes(void *data, size_t size)
+{
+    size_t *bytes = data;
+
+    *bytes += size;
+    return malloc(size);
+}
+
+static void free_unpack_bytes(void *data, void *ptr)
+{
+    (void) data;
+    free(ptr);
+}
+
+static void test_remote_write_model_budget(void)
+{
+    size_t unpack_bytes = 0;
+    ProtobufCAllocator allocator = {count_unpack_bytes, free_unpack_bytes, &unpack_bytes};
+    Prometheus__WriteRequest *write;
+    struct cmt *context = NULL;
+    cfl_sds_t payload;
+    int ret;
+
+    payload = generate_remote_write_payload("zone", "west");
+    TEST_ASSERT(payload != NULL);
+    write = prometheus__write_request__unpack(&allocator, cfl_sds_len(payload),
+                                              (const uint8_t *) payload);
+    TEST_ASSERT(write != NULL);
+    prometheus__write_request__free_unpacked(write, &allocator);
+
+    /* Enough for protobuf, but not for the populated gauge. */
+    ret = cmt_decode_prometheus_remote_write_create_with_budget(
+              &context, payload, cfl_sds_len(payload), unpack_bytes);
+    TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED);
+    TEST_CHECK(context == NULL);
+
+    ret = cmt_decode_prometheus_remote_write_create(&context, payload, cfl_sds_len(payload));
+    TEST_ASSERT(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS);
+    cmt_decode_prometheus_remote_write_destroy(context);
     cfl_sds_destroy(payload);
 }
 
@@ -691,6 +738,7 @@ void test_statsd_malformed_lines()
 }
 
 TEST_LIST = {
+    {"remote_write_model_budget", test_remote_write_model_budget},
     {"remote_write_unpack_budget", test_remote_write_unpack_budget},
     {"prometheus_remote_write", test_prometheus_remote_write},
     {"prometheus_remote_write_missing_label_name_rejected", test_prometheus_remote_write_missing_label_name_rejected},
