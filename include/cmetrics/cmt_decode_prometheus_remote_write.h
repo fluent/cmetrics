@@ -33,6 +33,13 @@
 #define CMT_DECODE_PROMETHEUS_REMOTE_WRITE_UNPACK_ERROR            6
 #define CMT_DECODE_PROMETHEUS_REMOTE_WRITE_UNSUPPORTED_METRIC_TYPE 7
 
+#define CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED         8
+#define CMT_DECODE_PROMETHEUS_REMOTE_WRITE_DEFAULT_BUDGET          64000000
+
+/* Limit cumulative bytes requested by protobuf-c while unpacking one request. */
+int cmt_decode_prometheus_remote_write_create_with_budget(struct cmt **out_cmt,
+                                                         char *in_buf, size_t in_size,
+                                                         size_t budget);
 int cmt_decode_prometheus_remote_write_create(struct cmt **out_cmt, char *in_buf, size_t in_size);
 void cmt_decode_prometheus_remote_write_destroy(struct cmt *cmt);
 
