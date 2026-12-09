@@ -22,13 +22,15 @@ REPETITIONS=5 benchmarks/run-perf.sh \
 The executable also accepts individual workloads:
 
 ```text
-cmt-benchmark cat|lookup|update|prometheus|opentelemetry|opentelemetry-mixed CARDINALITY OPERATIONS
+cmt-benchmark cat|lookup|update|prometheus|opentelemetry|opentelemetry-mixed|opentelemetry-families CARDINALITY OPERATIONS
 ```
 
 The `opentelemetry` workload repeatedly encodes a labeled counter with the
 requested number of series. The `opentelemetry-mixed` workload creates that
 many counter, gauge, and histogram series to exercise scalar and aggregate
-protobuf data points in the same request.
+protobuf data points in the same request. The `opentelemetry-families`
+workload creates one gauge family per series, as the Prometheus remote write
+decoder does, so the request carries the requested number of metrics.
 
 Compare medians from at least five alternating before/after runs. Keep CPU
 frequency policy, compiler, flags, machine load, and input parameters fixed.
