@@ -1919,6 +1919,87 @@ static void test_opentelemetry_many_attributes(void)
     }
 }
 
+/*
+ * Many families with one series each, as the Prometheus remote write decoder
+ * creates them: every family must be encoded once, with its own value.
+ */
+static void test_opentelemetry_encode_many_families(void)
+{
+    int                ret;
+    int                index;
+    int                family_count;
+    double             value_sum;
+    char               name[32];
+    char               label[32];
+    char              *values[] = {label};
+    size_t             offset;
+    cfl_sds_t          payload;
+    struct cfl_list    result_list;
+    struct cfl_list   *context_head;
+    struct cfl_list   *gauge_head;
+    struct cmt        *cmt;
+    struct cmt        *decoded_context;
+    struct cmt_gauge  *gauge;
+    struct cmt_metric *metric;
+
+    cmt = cmt_create();
+    TEST_CHECK(cmt != NULL);
+    if (cmt == NULL) {
+        return;
+    }
+
+    for (index = 0; index < 1000; index++) {
+        snprintf(name, sizeof(name), "family_%d", index);
+        snprintf(label, sizeof(label), "series-%d", index);
+        gauge = cmt_gauge_create(cmt, "test", "", name, "help",
+                                 1, (char *[]) {"series"});
+        TEST_CHECK(gauge != NULL);
+        if (gauge == NULL) {
+            cmt_destroy(cmt);
+            return;
+        }
+        ret = cmt_gauge_set(gauge, 1, (double) index, 1, values);
+        TEST_CHECK(ret == 0);
+    }
+
+    payload = cmt_encode_opentelemetry_create(cmt);
+    cmt_destroy(cmt);
+    TEST_CHECK(payload != NULL);
+    if (payload == NULL) {
+        return;
+    }
+
+    offset = 0;
+    ret = cmt_decode_opentelemetry_create(&result_list,
+                                          payload, cfl_sds_len(payload),
+                                          &offset);
+    TEST_CHECK(ret == CMT_DECODE_OPENTELEMETRY_SUCCESS);
+    if (ret == CMT_DECODE_OPENTELEMETRY_SUCCESS) {
+        family_count = 0;
+        value_sum = 0;
+
+        cfl_list_foreach(context_head, &result_list) {
+            decoded_context = cfl_list_entry(context_head, struct cmt, _head);
+            cfl_list_foreach(gauge_head, &decoded_context->gauges) {
+                gauge = cfl_list_entry(gauge_head, struct cmt_gauge, _head);
+                TEST_CHECK(cfl_list_size(&gauge->map->metrics) == 1);
+                metric = cfl_list_entry_first(&gauge->map->metrics,
+                                              struct cmt_metric, _head);
+                value_sum += cmt_metric_get_value(metric);
+                family_count++;
+            }
+        }
+
+        TEST_CHECK(family_count == 1000);
+        TEST_MSG("decoded families: %d", family_count);
+        /* 0 + 1 + ... + 999 */
+        TEST_CHECK(value_sum == 499500.0);
+        cmt_decode_opentelemetry_destroy(&result_list);
+    }
+
+    cfl_sds_destroy(payload);
+}
+
 static void test_opentelemetry_missing_metric_name_rejected(void)
 {
     struct cfl_list result_list;
@@ -4007,6 +4088,7 @@ static void test_otlp_restore_keeps_unbound_legacy_points(void)
 }
 
 TEST_LIST = {
+    {"opentelemetry_encode_many_families", test_opentelemetry_encode_many_families},
     {"otlp_restore_binds_points_by_identity", test_otlp_restore_binds_points_by_identity},
     {"otlp_restore_drops_stale_observation", test_otlp_restore_drops_stale_observation},
     {"otlp_restore_drops_changed_value", test_otlp_restore_drops_changed_value},
