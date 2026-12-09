@@ -32,6 +32,16 @@ if (CMT_BUILD_PROMETHEUS_TEXT_DECODER)
         prometheus_parser.c)
 endif()
 
+# The OTLP decoder failure test replaces cfl_sds_create() at link time, which
+# needs a linker with symbol wrapping support (GNU ld, gold, lld, mold).
+include(CheckLinkerFlag)
+check_linker_flag(C "-Wl,--wrap=cfl_sds_create" CMT_HAVE_LINKER_SYMBOL_WRAP)
+if (CMT_HAVE_LINKER_SYMBOL_WRAP)
+    set(UNIT_TESTS_FILES
+        ${UNIT_TESTS_FILES}
+        opentelemetry_decode_failure.c)
+endif()
+
 set(CMT_TESTS_DATA_PATH "${CMAKE_CURRENT_SOURCE_DIR}/data")
 configure_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/cmt_tests_config.h.in"
@@ -61,3 +71,8 @@ endif()
     WORKING_DIRECTORY ${CMAKE_HOME_DIRECTORY}/tests)
   set_tests_properties(${source_file_we} PROPERTIES LABELS "internal")
 endforeach()
+
+if (CMT_HAVE_LINKER_SYMBOL_WRAP)
+    target_link_options(cmt-test-opentelemetry_decode_failure PRIVATE
+                        "-Wl,--wrap=cfl_sds_create")
+endif()
