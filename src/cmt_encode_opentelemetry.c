@@ -2096,7 +2096,12 @@ static int append_metric_to_scope_metrics(
 {
     size_t metric_slot_index;
 
-    for (metric_slot_index = 0 ;
+    /*
+     * Slots are only filled here, in order, so the first free one is at
+     * n_metrics. Scanning from slot zero made packing quadratic in the
+     * number of metrics.
+     */
+    for (metric_slot_index = metrics->n_metrics ;
          metric_slot_index < metric_slot_limit;
          metric_slot_index++) {
         if (metrics->metrics[metric_slot_index] == NULL) {
