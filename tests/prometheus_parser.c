@@ -2000,6 +2000,111 @@ void test_duplicate_label_and_help()
     }
 }
 
+static void check_embedded_nul(const char *prefix, const char *suffix,
+                               size_t nul_count)
+{
+    int status;
+    char *in_buf;
+    char errbuf[256];
+    size_t prefix_size;
+    size_t suffix_size;
+    struct cmt *cmt;
+    struct cmt_decode_prometheus_parse_opts opts;
+
+    prefix_size = strlen(prefix);
+    suffix_size = strlen(suffix);
+
+    in_buf = calloc(1, prefix_size + nul_count + suffix_size);
+    TEST_ASSERT(in_buf != NULL);
+
+    memcpy(in_buf, prefix, prefix_size);
+    memcpy(&in_buf[prefix_size + nul_count], suffix, suffix_size);
+
+    memset(&opts, 0, sizeof(opts));
+    memset(errbuf, 0, sizeof(errbuf));
+    opts.errbuf = errbuf;
+    opts.errbuf_size = sizeof(errbuf);
+
+    cmt = NULL;
+    status = cmt_decode_prometheus_create(&cmt, in_buf,
+                                          prefix_size + nul_count + suffix_size,
+                                          &opts);
+    TEST_CHECK(status == CMT_DECODE_PROMETHEUS_SYNTAX_ERROR);
+    TEST_MSG("prefix '%s', %zu NUL bytes, status %d", prefix, nul_count, status);
+    TEST_CHECK(strstr(errbuf, "NUL") != NULL);
+    TEST_MSG("errbuf: %s", errbuf);
+
+    if (status == 0) {
+        cmt_decode_prometheus_destroy(cmt);
+    }
+
+    free(in_buf);
+}
+
+void test_embedded_nul()
+{
+    int i;
+    int status;
+    cfl_sds_t result;
+    struct cmt *cmt;
+    size_t counts[] = {1, 100000};
+    const char terminated[] = "metric_name {key=\"1\"} 1\n";
+    const char padded[] = "metric_name {key=\"1\"} 1\n\0\0\0";
+    const char empty[] = "\0\0\0";
+
+    /*
+     * NUL bytes in the middle of the input are reported as a syntax error,
+     * no matter which part of the text they show up in or how many they are.
+     */
+    for (i = 0; i < 2; i++) {
+        /* comment */
+        check_embedded_nul("# ", "\nmetric_name 1\n", counts[i]);
+        /* label value */
+        check_embedded_nul("metric_name{key=\"", "\"} 1\n", counts[i]);
+        /* docstring */
+        check_embedded_nul("# HELP metric_name ", "\nmetric_name 1\n", counts[i]);
+        /* metric name of HELP and TYPE lines */
+        check_embedded_nul("# HELP ", " doc\nmetric_name 1\n", counts[i]);
+        check_embedded_nul("# TYPE ", " gauge\nmetric_name 1\n", counts[i]);
+        /* between samples */
+        check_embedded_nul("metric_name 1\n", "metric_name 2\n", counts[i]);
+    }
+
+    /* a length that covers the string terminator keeps decoding */
+    status = cmt_decode_prometheus_create(&cmt, terminated, sizeof(terminated), NULL);
+    TEST_CHECK(status == 0);
+    if (status == 0) {
+        result = cmt_encode_prometheus_create(cmt, CMT_FALSE);
+        TEST_CHECK(strcmp(result,
+                    "# HELP metric_name\n"
+                    "# TYPE metric_name untyped\n"
+                    "metric_name{key=\"1\"} 1\n") == 0);
+        TEST_MSG("%s", result);
+        cfl_sds_destroy(result);
+        cmt_decode_prometheus_destroy(cmt);
+    }
+
+    /* the same applies to a buffer padded with NUL bytes */
+    status = cmt_decode_prometheus_create(&cmt, padded, sizeof(padded), NULL);
+    TEST_CHECK(status == 0);
+    if (status == 0) {
+        result = cmt_encode_prometheus_create(cmt, CMT_FALSE);
+        TEST_CHECK(strcmp(result,
+                    "# HELP metric_name\n"
+                    "# TYPE metric_name untyped\n"
+                    "metric_name{key=\"1\"} 1\n") == 0);
+        TEST_MSG("%s", result);
+        cfl_sds_destroy(result);
+        cmt_decode_prometheus_destroy(cmt);
+    }
+
+    /* a buffer that only holds NUL bytes is handled as an empty input */
+    status = cmt_decode_prometheus_create(&cmt, "", 0, NULL);
+    TEST_CHECK(status == CMT_DECODE_PROMETHEUS_SYNTAX_ERROR);
+    status = cmt_decode_prometheus_create(&cmt, empty, sizeof(empty), NULL);
+    TEST_CHECK(status == CMT_DECODE_PROMETHEUS_SYNTAX_ERROR);
+}
+
 TEST_LIST = {
     {"header_help", test_header_help},
     {"header_type", test_header_type},
@@ -2043,5 +2148,6 @@ TEST_LIST = {
     {"lexer_unmatched_input", test_lexer_unmatched_input},
     {"histogram_summary_shorter_instance", test_histogram_summary_shorter_instance},
     {"duplicate_label_and_help", test_duplicate_label_and_help},
+    {"embedded_nul", test_embedded_nul},
     { 0 }
 };
