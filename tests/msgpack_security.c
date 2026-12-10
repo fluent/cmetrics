@@ -157,8 +157,11 @@ static void check_document(int type, int mode, const char *duplicate)
     if (mode == 0 && duplicate == NULL) {
         TEST_CHECK(result == CMT_DECODE_MSGPACK_SUCCESS);
         if (result == CMT_DECODE_MSGPACK_SUCCESS) {
+            encoded = NULL;
             TEST_CHECK(cmt_encode_msgpack_create(context, &encoded, &encoded_size) == 0);
-            cmt_encode_msgpack_destroy(encoded);
+            if (encoded != NULL) {
+                cmt_encode_msgpack_destroy(encoded);
+            }
         }
     }
     else {
@@ -302,8 +305,11 @@ static int decode_samples_document(int type, int section, int count)
 
     result = cmt_decode_msgpack_create(&context, data, size, &offset);
     if (result == CMT_DECODE_MSGPACK_SUCCESS) {
+        encoded = NULL;
         TEST_CHECK(cmt_encode_msgpack_create(context, &encoded, &encoded_size) == 0);
-        cmt_encode_msgpack_destroy(encoded);
+        if (encoded != NULL) {
+            cmt_encode_msgpack_destroy(encoded);
+        }
         cmt_decode_msgpack_destroy(context);
     }
     free(data);
@@ -454,8 +460,11 @@ static void test_static_label_components(void)
             TEST_CHECK(label->key != NULL && strcmp(label->key, "key") == 0);
             TEST_CHECK(label->val != NULL && strcmp(label->val, "value") == 0);
         }
+        encoded = NULL;
         TEST_CHECK(cmt_encode_msgpack_create(context, &encoded, &encoded_size) == 0);
-        cmt_encode_msgpack_destroy(encoded);
+        if (encoded != NULL) {
+            cmt_encode_msgpack_destroy(encoded);
+        }
     }
     if (context != NULL) {
         cmt_decode_msgpack_destroy(context);
