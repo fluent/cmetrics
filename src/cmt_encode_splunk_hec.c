@@ -93,13 +93,14 @@ static cfl_sds_t double_to_string(double val)
 }
 
 /*
- * Render a double destined for the inside of an already quoted JSON string,
- * such as the 'le' bound of a bucket or the 'qt' label of a quantile. Those
- * cannot take the quoted form double_to_string() uses for a JSON value, and
- * the infinities are spelled like the "+Inf" written for the implicit top
- * bucket so both forms agree.
+ * Append a double to the inside of an already quoted JSON string, such as the
+ * 'le' bound of a bucket or the 'qt' label of a quantile. Those cannot take
+ * the quoted form double_to_string() uses for a JSON value, and the
+ * infinities are spelled like the "+Inf" written for the implicit top bucket
+ * so both forms agree. The non-finite names are appended as they are, there
+ * is no intermediate buffer that could fail and leave the quoted form behind.
  */
-static cfl_sds_t double_to_inner_string(double val)
+static void append_inner_double(cfl_sds_t *buf, double val)
 {
     size_t name_length;
     const char *name;
@@ -108,13 +109,16 @@ static cfl_sds_t double_to_inner_string(double val)
     name = cmt_double_non_finite_name(val, CMT_DOUBLE_NAME_PROMETHEUS,
                                       &name_length);
     if (name != NULL) {
-        str = cfl_sds_create_len(name, (int) name_length);
-        if (str != NULL) {
-            return str;
-        }
+        cfl_sds_cat_safe(buf, name, name_length);
+
+        return;
     }
 
-    return double_to_string(val);
+    str = double_to_string(val);
+    if (str != NULL) {
+        cfl_sds_cat_safe(buf, str, cfl_sds_len(str));
+        cfl_sds_destroy(str);
+    }
 }
 
 static void destroy_temporary_metric_labels(struct cmt_metric *metric)
@@ -426,7 +430,6 @@ static void format_histogram_bucket(struct cmt_splunk_hec_context *context, cfl_
     int index;
     int len = 0;
     char tmp[128];
-    cfl_sds_t val;
     double metric_val;
     struct cmt_histogram *histogram;
     struct cmt_histogram_buckets *buckets;
@@ -450,9 +453,7 @@ static void format_histogram_bucket(struct cmt_splunk_hec_context *context, cfl_
 
         if (index < buckets->count) {
             cfl_sds_cat_safe(buf, "\"", 1);
-            val = double_to_inner_string(buckets->upper_bounds[index]);
-            cfl_sds_cat_safe(buf, val, cfl_sds_len(val));
-            cfl_sds_destroy(val);
+            append_inner_double(buf, buckets->upper_bounds[index]);
             cfl_sds_cat_safe(buf, "\"", 1);
         }
         else {
@@ -563,7 +564,6 @@ static void format_summary_metric(struct cmt_splunk_hec_context *context, cfl_sd
     int index;
     int len = 0;
     char tmp[128];
-    cfl_sds_t val;
     double metric_val;
     struct cmt_summary *summary;
     cfl_sds_t metric_str;
@@ -583,9 +583,7 @@ static void format_summary_metric(struct cmt_splunk_hec_context *context, cfl_sd
 
             /* quantiles */
             cfl_sds_cat_safe(buf, ",\"qt\":\"", 7);
-            val = double_to_inner_string(summary->quantiles[index]);
-            cfl_sds_cat_safe(buf, val, cfl_sds_len(val));
-            cfl_sds_destroy(val);
+            append_inner_double(buf, summary->quantiles[index]);
             cfl_sds_cat_safe(buf, "\"", 1);
 
             /* Format labels */
