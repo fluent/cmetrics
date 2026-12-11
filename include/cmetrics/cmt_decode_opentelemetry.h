@@ -31,6 +31,13 @@
 #define CMT_DECODE_OPENTELEMETRY_KVLIST_ACCESS_ERROR    3
 #define CMT_DECODE_OPENTELEMETRY_ARRAY_ACCESS_ERROR     4
 
+/*
+ * Empty label placeholders one request may make the decoder create. The keys
+ * of a metric accumulate across its data points and every point stores a
+ * value or a placeholder for each key known when it is decoded.
+ */
+#define CMT_DECODE_OPENTELEMETRY_MAX_LABEL_PLACEHOLDERS (1024 * 1024)
+
 struct cmt_opentelemetry_decode_context {
     struct cmt        *cmt;
     struct cmt_map    *map;

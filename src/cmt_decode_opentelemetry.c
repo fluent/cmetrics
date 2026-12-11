@@ -2193,6 +2193,189 @@ static void destroy_context_list(struct cfl_list *context_list)
     }
 }
 
+/*
+ * The keys of a metric accumulate across its data points and every point
+ * stores a label for each key known once its own attributes are resolved,
+ * an empty placeholder for the keys it does not carry. Count those
+ * placeholders before decoding so a request cannot turn a few bytes per
+ * point into a label per key per point.
+ */
+struct label_placeholder_count {
+    struct cmt_label_index index;
+    size_t                *stamps;
+    size_t                 stamp_capacity;
+    size_t                 point;
+    size_t                 placeholders;
+};
+
+static int count_point_placeholders(struct label_placeholder_count *count,
+                                    size_t attribute_count,
+                                    Opentelemetry__Proto__Common__V1__KeyValue **attributes)
+{
+    Opentelemetry__Proto__Common__V1__KeyValue *attribute;
+    size_t                                      attribute_index;
+    size_t                                      position;
+    size_t                                      distinct;
+    size_t                                      capacity;
+    size_t                                     *stamps;
+
+    /* label-less points update the static sample */
+    if (attribute_count == 0 || attributes == NULL) {
+        return CMT_DECODE_OPENTELEMETRY_SUCCESS;
+    }
+
+    count->point++;
+    distinct = 0;
+
+    for (attribute_index = 0; attribute_index < attribute_count; attribute_index++) {
+        attribute = attributes[attribute_index];
+
+        /* rejected by decode_data_point_labels() */
+        if (attribute == NULL || attribute->key == NULL || attribute->key[0] == '\0') {
+            continue;
+        }
+
+        if (!cmt_label_index_lookup(&count->index, attribute->key, &position)) {
+            if (cmt_label_index_insert(&count->index, attribute->key, &position) != 0) {
+                return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+            }
+
+            if (position >= count->stamp_capacity) {
+                capacity = count->stamp_capacity ? count->stamp_capacity * 2 : 64;
+                if (capacity <= position || capacity > SIZE_MAX / sizeof(size_t)) {
+                    return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+                }
+
+                stamps = realloc(count->stamps, capacity * sizeof(size_t));
+                if (stamps == NULL) {
+                    return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+                }
+
+                memset(&stamps[count->stamp_capacity], 0,
+                       (capacity - count->stamp_capacity) * sizeof(size_t));
+                count->stamps = stamps;
+                count->stamp_capacity = capacity;
+            }
+        }
+
+        if (count->stamps[position] != count->point) {
+            count->stamps[position] = count->point;
+            distinct++;
+        }
+    }
+
+    count->placeholders += count->index.key_count - distinct;
+
+    if (count->placeholders > CMT_DECODE_OPENTELEMETRY_MAX_LABEL_PLACEHOLDERS) {
+        return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+    }
+
+    return CMT_DECODE_OPENTELEMETRY_SUCCESS;
+}
+
+#define COUNT_DATA_POINT_PLACEHOLDERS(count, data, result)                       \
+    do {                                                                         \
+        size_t point_index;                                                      \
+        for (point_index = 0;                                                    \
+             (data) != NULL && (data)->data_points != NULL &&                    \
+             result == CMT_DECODE_OPENTELEMETRY_SUCCESS &&                       \
+             point_index < (data)->n_data_points;                                \
+             point_index++) {                                                    \
+            if ((data)->data_points[point_index] != NULL) {                      \
+                result = count_point_placeholders(                               \
+                            count,                                               \
+                            (data)->data_points[point_index]->n_attributes,      \
+                            (data)->data_points[point_index]->attributes);       \
+            }                                                                    \
+        }                                                                        \
+    } while (0)
+
+static int count_metric_placeholders(struct label_placeholder_count *count,
+                                     Opentelemetry__Proto__Metrics__V1__Metric *metric)
+{
+    int result;
+
+    /* every metric is decoded into a map of its own */
+    if (cmt_label_index_init(&count->index, NULL) != 0) {
+        return CMT_DECODE_OPENTELEMETRY_ALLOCATION_ERROR;
+    }
+
+    result = CMT_DECODE_OPENTELEMETRY_SUCCESS;
+
+    switch (metric->data_case) {
+    case OPENTELEMETRY__PROTO__METRICS__V1__METRIC__DATA_GAUGE:
+        COUNT_DATA_POINT_PLACEHOLDERS(count, metric->gauge, result);
+        break;
+    case OPENTELEMETRY__PROTO__METRICS__V1__METRIC__DATA_SUM:
+        COUNT_DATA_POINT_PLACEHOLDERS(count, metric->sum, result);
+        break;
+    case OPENTELEMETRY__PROTO__METRICS__V1__METRIC__DATA_HISTOGRAM:
+        COUNT_DATA_POINT_PLACEHOLDERS(count, metric->histogram, result);
+        break;
+    case OPENTELEMETRY__PROTO__METRICS__V1__METRIC__DATA_EXPONENTIAL_HISTOGRAM:
+        COUNT_DATA_POINT_PLACEHOLDERS(count, metric->exponential_histogram, result);
+        break;
+    case OPENTELEMETRY__PROTO__METRICS__V1__METRIC__DATA_SUMMARY:
+        COUNT_DATA_POINT_PLACEHOLDERS(count, metric->summary, result);
+        break;
+    default:
+        break;
+    }
+
+    cmt_label_index_destroy(&count->index);
+
+    return result;
+}
+
+static int validate_label_placeholders(
+    Opentelemetry__Proto__Collector__Metrics__V1__ExportMetricsServiceRequest *request)
+{
+    struct label_placeholder_count                    count;
+    Opentelemetry__Proto__Metrics__V1__ResourceMetrics *resource_metrics;
+    Opentelemetry__Proto__Metrics__V1__ScopeMetrics    *scope_metrics;
+    size_t                                             resource_index;
+    size_t                                             scope_index;
+    size_t                                             metric_index;
+    int                                                result;
+
+    memset(&count, 0, sizeof(count));
+    result = CMT_DECODE_OPENTELEMETRY_SUCCESS;
+
+    for (resource_index = 0;
+         result == CMT_DECODE_OPENTELEMETRY_SUCCESS &&
+         resource_index < request->n_resource_metrics;
+         resource_index++) {
+        resource_metrics = request->resource_metrics[resource_index];
+        if (resource_metrics == NULL || resource_metrics->scope_metrics == NULL) {
+            continue;
+        }
+
+        for (scope_index = 0;
+             result == CMT_DECODE_OPENTELEMETRY_SUCCESS &&
+             scope_index < resource_metrics->n_scope_metrics;
+             scope_index++) {
+            scope_metrics = resource_metrics->scope_metrics[scope_index];
+            if (scope_metrics == NULL || scope_metrics->metrics == NULL) {
+                continue;
+            }
+
+            for (metric_index = 0;
+                 result == CMT_DECODE_OPENTELEMETRY_SUCCESS &&
+                 metric_index < scope_metrics->n_metrics;
+                 metric_index++) {
+                if (scope_metrics->metrics[metric_index] != NULL) {
+                    result = count_metric_placeholders(&count,
+                                                       scope_metrics->metrics[metric_index]);
+                }
+            }
+        }
+    }
+
+    free(count.stamps);
+
+    return result;
+}
+
 static int decode_service_request(struct cfl_list *context_list,
     Opentelemetry__Proto__Collector__Metrics__V1__ExportMetricsServiceRequest *service_request)
 {
@@ -2204,6 +2387,11 @@ static int decode_service_request(struct cfl_list *context_list,
     if (service_request->n_resource_metrics > 0) {
         if (service_request->resource_metrics == NULL) {
             return CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR;
+        }
+
+        result = validate_label_placeholders(service_request);
+        if (result != CMT_DECODE_OPENTELEMETRY_SUCCESS) {
+            return result;
         }
 
         for (index = 0 ;
