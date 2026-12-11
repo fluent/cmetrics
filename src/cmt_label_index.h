@@ -62,6 +62,13 @@ int cmt_label_index_reserve(struct cmt_label_index *index, size_t count);
 int cmt_label_index_lookup(struct cmt_label_index *index, const char *name,
                            size_t *position);
 
+/*
+ * Index a key the caller keeps alive (no map update): 0 and its position,
+ * or -1. Lets a caller count the keys of a metric before building it.
+ */
+int cmt_label_index_insert(struct cmt_label_index *index, const char *name,
+                           size_t *position);
+
 /* Append a new key to the map and index it: 0 and its position, or -1 */
 int cmt_label_index_append(struct cmt_label_index *index, struct cmt_map *map,
                            const char *name, size_t *position);

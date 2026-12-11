@@ -220,6 +220,18 @@ int cmt_label_index_lookup(struct cmt_label_index *index, const char *name,
     return CMT_FALSE;
 }
 
+int cmt_label_index_insert(struct cmt_label_index *index, const char *name,
+                           size_t *position)
+{
+    if (insert(index, name, index->key_count) != 0) {
+        return -1;
+    }
+
+    *position = index->key_count++;
+
+    return 0;
+}
+
 int cmt_label_index_append(struct cmt_label_index *index, struct cmt_map *map,
                            const char *name, size_t *position)
 {
