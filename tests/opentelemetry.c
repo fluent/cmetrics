@@ -2392,6 +2392,74 @@ static void test_opentelemetry_data_point_label_layout(void)
     cfl_sds_destroy(payload);
 }
 
+/*
+ * Decode a gauge of point_count points. With distinct_keys every point
+ * brings one key of its own, so point i holds i placeholders; without it
+ * all points share the same key and none is created.
+ */
+static int decode_placeholder_payload(size_t point_count, int distinct_keys)
+{
+    struct label_layout_point *points;
+    struct cfl_list            result_list;
+    char                     (*keys)[24];
+    cfl_sds_t                  payload;
+    size_t                     offset;
+    size_t                     index;
+    int                        ret;
+
+    points = calloc(point_count, sizeof(struct label_layout_point));
+    keys = calloc(point_count, sizeof(*keys));
+    if (points == NULL || keys == NULL) {
+        free(points);
+        free(keys);
+        return -1;
+    }
+
+    for (index = 0; index < point_count; index++) {
+        snprintf(keys[index], sizeof(keys[index]), "k%zu",
+                 distinct_keys ? index : (size_t) 0);
+        points[index].attribute_count = 1;
+        points[index].keys[0] = keys[index];
+        points[index].values[0] = "v";
+    }
+
+    payload = generate_gauge_otlp_payload_from_points(points, point_count);
+    free(points);
+    free(keys);
+    if (payload == NULL) {
+        return -1;
+    }
+
+    offset = 0;
+    ret = cmt_decode_opentelemetry_create(&result_list, payload,
+                                          cfl_sds_len(payload), &offset);
+    if (ret == CMT_DECODE_OPENTELEMETRY_SUCCESS) {
+        cmt_decode_opentelemetry_destroy(&result_list);
+    }
+
+    cfl_sds_destroy(payload);
+
+    return ret;
+}
+
+static void test_opentelemetry_data_point_label_placeholders(void)
+{
+    cmt_initialize();
+
+    /* points that share their keys create no placeholders */
+    TEST_CHECK(decode_placeholder_payload(4096, CMT_FALSE) ==
+               CMT_DECODE_OPENTELEMETRY_SUCCESS);
+
+    /* n points with a key of their own create n * (n - 1) / 2 placeholders:
+     * 1448 points stay below the limit of 1048576 and 1449 exceed it */
+    TEST_CHECK(decode_placeholder_payload(1448, CMT_TRUE) ==
+               CMT_DECODE_OPENTELEMETRY_SUCCESS);
+    TEST_CHECK(decode_placeholder_payload(1449, CMT_TRUE) ==
+               CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR);
+    TEST_CHECK(decode_placeholder_payload(2048, CMT_TRUE) ==
+               CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR);
+}
+
 /* Elapsed nanoseconds of the fastest of three decodes of the payload. */
 static uint64_t time_opentelemetry_decode(cfl_sds_t payload)
 {
@@ -4582,6 +4650,7 @@ TEST_LIST = {
     {"opentelemetry_many_attributes",                  test_opentelemetry_many_attributes},
     {"opentelemetry_data_point_many_attributes",       test_opentelemetry_data_point_many_attributes},
     {"opentelemetry_data_point_label_layout",          test_opentelemetry_data_point_label_layout},
+    {"opentelemetry_data_point_label_placeholders",    test_opentelemetry_data_point_label_placeholders},
     {"opentelemetry_data_point_attribute_scaling",     test_opentelemetry_data_point_attribute_scaling},
     {"opentelemetry_missing_metric_name_rejected",     test_opentelemetry_missing_metric_name_rejected},
     {"opentelemetry_missing_metric_data_rejected",     test_opentelemetry_missing_metric_data_rejected},
