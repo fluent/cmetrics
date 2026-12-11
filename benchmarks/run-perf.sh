@@ -23,6 +23,7 @@ run_repeated update 1 5000000
 run_repeated prometheus 5000 100
 run_repeated opentelemetry 5000 100
 run_repeated opentelemetry-mixed 2000 100
+run_repeated opentelemetry-families 5000 20
 
 perf stat \
     -e cycles,instructions,branches,branch-misses,cache-misses \

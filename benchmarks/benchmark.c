@@ -317,6 +317,73 @@ static int benchmark_opentelemetry_mixed(size_t cardinality, size_t operations)
     return 0;
 }
 
+/*
+ * One gauge family per series, as the Prometheus remote write decoder creates
+ * them, so the request carries CARDINALITY metrics instead of CARDINALITY data
+ * points of one metric.
+ */
+static int create_family_series(struct cmt *cmt, size_t cardinality)
+{
+    size_t index;
+    char name[32];
+    char label[32];
+    char *values[] = {label};
+    struct cmt_gauge *gauge;
+
+    for (index = 0; index < cardinality; index++) {
+        snprintf(name, sizeof(name), "family_%zu", index);
+        snprintf(label, sizeof(label), "series-%zu", index);
+        gauge = cmt_gauge_create(cmt, "bench", "", name, "benchmark family",
+                                 1, (char *[]) {"series"});
+        if (gauge == NULL ||
+            cmt_gauge_set(gauge, index + 1, (double) index, 1, values) != 0) {
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+static int benchmark_opentelemetry_families(size_t cardinality,
+                                            size_t operations)
+{
+    size_t index;
+    size_t bytes;
+    uint64_t start;
+    uint64_t elapsed;
+    cfl_sds_t output;
+    struct cmt *cmt;
+
+    bytes = 0;
+    cmt = cmt_create();
+    if (cmt == NULL || create_family_series(cmt, cardinality) != 0) {
+        cmt_destroy(cmt);
+        return -1;
+    }
+
+    start = monotonic_ns();
+    for (index = 0; index < operations; index++) {
+        output = cmt_encode_opentelemetry_create(cmt);
+        if (output == NULL) {
+            cmt_destroy(cmt);
+            return -1;
+        }
+        bytes += cfl_sds_len(output);
+        cmt_encode_opentelemetry_destroy(output);
+    }
+    elapsed = monotonic_ns() - start;
+
+    printf("benchmark=opentelemetry-families cardinality=%zu operations=%zu "
+           "bytes=%zu elapsed_ns=%" PRIu64 " ns_per_op=%.2f "
+           "mb_per_second=%.2f\n",
+           cardinality, operations, bytes, elapsed,
+           (double) elapsed / operations,
+           ((double) bytes / (1024.0 * 1024.0)) /
+           ((double) elapsed / 1000000000.0));
+    cmt_destroy(cmt);
+    return 0;
+}
+
 static int benchmark_cat(size_t cardinality, size_t operations)
 {
     size_t source_index;
@@ -409,7 +476,7 @@ int main(int argc, char **argv)
 
     if (argc != 4) {
         fprintf(stderr, "usage: %s cat|lookup|update|prometheus|opentelemetry|"
-                        "opentelemetry-mixed "
+                        "opentelemetry-mixed|opentelemetry-families "
                         "CARDINALITY OPERATIONS\n",
                 argv[0]);
         return EXIT_FAILURE;
@@ -440,6 +507,10 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "opentelemetry-mixed") == 0) {
         return benchmark_opentelemetry_mixed(cardinality, operations) == 0 ?
+               EXIT_SUCCESS : EXIT_FAILURE;
+    }
+    if (strcmp(argv[1], "opentelemetry-families") == 0) {
+        return benchmark_opentelemetry_families(cardinality, operations) == 0 ?
                EXIT_SUCCESS : EXIT_FAILURE;
     }
 

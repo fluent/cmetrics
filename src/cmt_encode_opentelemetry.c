@@ -2101,7 +2101,12 @@ static int append_metric_to_scope_metrics(
 {
     size_t metric_slot_index;
 
-    for (metric_slot_index = 0 ;
+    /*
+     * Slots are only filled here, in order, so the first free one is at
+     * n_metrics. Scanning from slot zero made packing quadratic in the
+     * number of metrics.
+     */
+    for (metric_slot_index = metrics->n_metrics ;
          metric_slot_index < metric_slot_limit;
          metric_slot_index++) {
         if (metrics->metrics[metric_slot_index] == NULL) {
@@ -3648,7 +3653,8 @@ int append_sample_to_metric(struct cmt_opentelemetry_context *context,
 
 int pack_basic_type(struct cmt_opentelemetry_context *context,
                     struct cmt_map *map,
-                    size_t *metric_index)
+                    size_t *metric_index,
+                    size_t metric_count)
 {
     int                                        aggregation_temporality_type;
     int                                        monotonism_flag;
@@ -3770,7 +3776,7 @@ int pack_basic_type(struct cmt_opentelemetry_context *context,
 
     result = append_metric_to_scope_metrics(context->scope_metrics_list[target_scope_index],
                                             metric,
-                                            get_metric_count(context->cmt));
+                                            metric_count);
 
     if (result != CMT_ENCODE_OPENTELEMETRY_SUCCESS) {
         destroy_metric(metric);
@@ -3807,6 +3813,7 @@ static cfl_sds_t render_opentelemetry_context_to_sds(
 
 cfl_sds_t cmt_encode_opentelemetry_create(struct cmt *cmt)
 {
+    size_t                            metric_count;
     size_t                            metric_index;
     struct cmt_opentelemetry_context *context;
     struct cmt_histogram             *histogram;
@@ -3830,10 +3837,18 @@ cfl_sds_t cmt_encode_opentelemetry_create(struct cmt *cmt)
 
     metric_index = 0;
 
+    /*
+     * The number of non-empty families bounds the metric slots of every scope.
+     * It walks all families and their samples, so count once instead of once
+     * per packed metric, which made encoding quadratic in the family count.
+     */
+    metric_count = get_metric_count(cmt);
+
     if (result == CMT_ENCODE_OPENTELEMETRY_SUCCESS) {
         cfl_list_foreach(head, &cmt->counters) {
             counter = cfl_list_entry(head, struct cmt_counter, _head);
-            result = pack_basic_type(context, counter->map, &metric_index);
+            result = pack_basic_type(context, counter->map, &metric_index,
+                                     metric_count);
 
             if (result != CMT_ENCODE_OPENTELEMETRY_SUCCESS) {
                 break;
@@ -3844,7 +3859,8 @@ cfl_sds_t cmt_encode_opentelemetry_create(struct cmt *cmt)
     if (result == CMT_ENCODE_OPENTELEMETRY_SUCCESS) {
         cfl_list_foreach(head, &cmt->gauges) {
             gauge = cfl_list_entry(head, struct cmt_gauge, _head);
-            result = pack_basic_type(context, gauge->map, &metric_index);
+            result = pack_basic_type(context, gauge->map, &metric_index,
+                                     metric_count);
 
             if (result != CMT_ENCODE_OPENTELEMETRY_SUCCESS) {
                 break;
@@ -3855,7 +3871,8 @@ cfl_sds_t cmt_encode_opentelemetry_create(struct cmt *cmt)
     if (result == CMT_ENCODE_OPENTELEMETRY_SUCCESS) {
         cfl_list_foreach(head, &cmt->untypeds) {
             untyped = cfl_list_entry(head, struct cmt_untyped, _head);
-            result = pack_basic_type(context, untyped->map, &metric_index);
+            result = pack_basic_type(context, untyped->map, &metric_index,
+                                     metric_count);
 
             if (result != CMT_ENCODE_OPENTELEMETRY_SUCCESS) {
                 break;
@@ -3866,7 +3883,8 @@ cfl_sds_t cmt_encode_opentelemetry_create(struct cmt *cmt)
     if (result == CMT_ENCODE_OPENTELEMETRY_SUCCESS) {
         cfl_list_foreach(head, &cmt->summaries) {
             summary = cfl_list_entry(head, struct cmt_summary, _head);
-            result = pack_basic_type(context, summary->map, &metric_index);
+            result = pack_basic_type(context, summary->map, &metric_index,
+                                     metric_count);
 
             if (result != CMT_ENCODE_OPENTELEMETRY_SUCCESS) {
                 break;
@@ -3877,7 +3895,8 @@ cfl_sds_t cmt_encode_opentelemetry_create(struct cmt *cmt)
     if (result == CMT_ENCODE_OPENTELEMETRY_SUCCESS) {
         cfl_list_foreach(head, &cmt->histograms) {
             histogram = cfl_list_entry(head, struct cmt_histogram, _head);
-            result = pack_basic_type(context, histogram->map, &metric_index);
+            result = pack_basic_type(context, histogram->map, &metric_index,
+                                     metric_count);
 
             if (result != CMT_ENCODE_OPENTELEMETRY_SUCCESS) {
                 break;
@@ -3888,7 +3907,8 @@ cfl_sds_t cmt_encode_opentelemetry_create(struct cmt *cmt)
     if (result == CMT_ENCODE_OPENTELEMETRY_SUCCESS) {
         cfl_list_foreach(head, &cmt->exp_histograms) {
             exp_histogram = cfl_list_entry(head, struct cmt_exp_histogram, _head);
-            result = pack_basic_type(context, exp_histogram->map, &metric_index);
+            result = pack_basic_type(context, exp_histogram->map, &metric_index,
+                                     metric_count);
 
             if (result != CMT_ENCODE_OPENTELEMETRY_SUCCESS) {
                 break;
