@@ -30,6 +30,21 @@
 #define CMT_DECODE_OPENTELEMETRY_INVALID_ARGUMENT_ERROR 2
 #define CMT_DECODE_OPENTELEMETRY_KVLIST_ACCESS_ERROR    3
 #define CMT_DECODE_OPENTELEMETRY_ARRAY_ACCESS_ERROR     4
+#define CMT_DECODE_OPENTELEMETRY_LABEL_LIMIT_ERROR      5
+
+/*
+ * A data point holds one label for every key its metric knows by the time the
+ * point is decoded: the value of an attribute it carries, or a placeholder for
+ * a key that only other points of the metric carry. Placeholders are the one
+ * part of a decoded point that is not backed by bytes of the payload, so their
+ * number is limited per data point. A payload with a point that needs more of
+ * them is rejected with CMT_DECODE_OPENTELEMETRY_LABEL_LIMIT_ERROR.
+ *
+ * The number of attributes of a point and the number of label keys of a metric
+ * are not limited: a point that carries most of the keys of its metric decodes
+ * whatever their count.
+ */
+#define CMT_DECODE_OPENTELEMETRY_MAX_ABSENT_LABELS      128
 
 struct cmt_opentelemetry_decode_context {
     struct cmt        *cmt;
