@@ -572,11 +572,13 @@ static int decode_data_point_labels(struct cmt *cmt,
     size_t                                      attribute_index;
     size_t                                      map_label_index;
     size_t                                      map_label_count;
+    size_t                                      present_count;
     size_t                                      label_index;
     Opentelemetry__Proto__Common__V1__KeyValue *attribute;
     int                                         result;
 
     result = CMT_DECODE_OPENTELEMETRY_SUCCESS;
+    present_count = 0;
 
     if (attribute_count == 0) {
         return result;
@@ -621,10 +623,24 @@ static int decode_data_point_labels(struct cmt *cmt,
             break;
         }
 
+        if (value_index_list[label_index] == NULL) {
+            present_count++;
+        }
+
         value_index_list[label_index] = (void *) attribute;
     }
 
     map_label_count = label_index_map->key_count;
+
+    /*
+     * The keys this point does not carry take one placeholder label each.
+     * Without a limit, points that each bring keys of their own make the
+     * labels of a metric grow with the square of the number of points.
+     */
+    if (result == CMT_DECODE_OPENTELEMETRY_SUCCESS &&
+        map_label_count - present_count > CMT_DECODE_OPENTELEMETRY_MAX_ABSENT_LABELS) {
+        result = CMT_DECODE_OPENTELEMETRY_LABEL_LIMIT_ERROR;
+    }
 
     for (map_label_index = 0 ;
          result == CMT_DECODE_OPENTELEMETRY_SUCCESS &&
