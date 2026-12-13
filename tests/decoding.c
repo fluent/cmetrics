@@ -333,10 +333,15 @@ static void test_remote_write_model_budget(void)
     int ret;
 
     payload = generate_remote_write_payload("zone", "west");
-    TEST_ASSERT(payload != NULL);
+    if (!TEST_CHECK(payload != NULL)) {
+        return;
+    }
     write = prometheus__write_request__unpack(&allocator, cfl_sds_len(payload),
                                               (const uint8_t *) payload);
-    TEST_ASSERT(write != NULL);
+    if (!TEST_CHECK(write != NULL)) {
+        cfl_sds_destroy(payload);
+        return;
+    }
     prometheus__write_request__free_unpacked(write, &allocator);
 
     /* Enough for protobuf, but not for the populated gauge. */
@@ -346,8 +351,139 @@ static void test_remote_write_model_budget(void)
     TEST_CHECK(context == NULL);
 
     ret = cmt_decode_prometheus_remote_write_create(&context, payload, cfl_sds_len(payload));
-    TEST_ASSERT(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS);
-    cmt_decode_prometheus_remote_write_destroy(context);
+    if (TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS)) {
+        cmt_decode_prometheus_remote_write_destroy(context);
+    }
+    cfl_sds_destroy(payload);
+}
+
+#define LABEL_INDEX_TEST_LABELS 256
+
+/* One gauge series with a single sample and many distinct labels */
+static cfl_sds_t generate_remote_write_many_labels_payload(void)
+{
+    Prometheus__WriteRequest request;
+    Prometheus__TimeSeries time_series;
+    Prometheus__Sample sample;
+    Prometheus__TimeSeries *time_series_list[1];
+    Prometheus__Sample *sample_list[1];
+    Prometheus__Label *labels;
+    Prometheus__Label **label_list;
+    char (*names)[16];
+    unsigned char *packed_payload;
+    cfl_sds_t payload = NULL;
+    size_t payload_size;
+    size_t i;
+
+    labels = calloc(LABEL_INDEX_TEST_LABELS, sizeof(*labels));
+    label_list = calloc(LABEL_INDEX_TEST_LABELS, sizeof(*label_list));
+    names = calloc(LABEL_INDEX_TEST_LABELS, sizeof(*names));
+    if (labels == NULL || label_list == NULL || names == NULL) {
+        goto done;
+    }
+
+    prometheus__write_request__init(&request);
+    prometheus__time_series__init(&time_series);
+    prometheus__sample__init(&sample);
+
+    for (i = 0; i < LABEL_INDEX_TEST_LABELS; i++) {
+        prometheus__label__init(&labels[i]);
+        if (i == 0) {
+            labels[i].name = "__name__";
+            labels[i].value = "rw_metric";
+        }
+        else {
+            snprintf(names[i], sizeof(names[i]), "k%zu", i);
+            labels[i].name = names[i];
+            labels[i].value = "v";
+        }
+        label_list[i] = &labels[i];
+    }
+    time_series.n_labels = LABEL_INDEX_TEST_LABELS;
+    time_series.labels = label_list;
+
+    sample.value = 1.0;
+    sample.timestamp = 123;
+    sample_list[0] = &sample;
+    time_series.n_samples = 1;
+    time_series.samples = sample_list;
+
+    time_series_list[0] = &time_series;
+    request.n_timeseries = 1;
+    request.timeseries = time_series_list;
+
+    payload_size = prometheus__write_request__get_packed_size(&request);
+    packed_payload = calloc(1, payload_size);
+    if (packed_payload != NULL) {
+        prometheus__write_request__pack(&request, packed_payload);
+        payload = cfl_sds_create_len((char *) packed_payload, payload_size);
+        free(packed_payload);
+    }
+
+done:
+    free(names);
+    free(label_list);
+    free(labels);
+
+    return payload;
+}
+
+/*
+ * The label index and the values array used to resolve the labels of a
+ * series are part of the budget: a series with many labels and one sample
+ * needs room for them on top of the unpacked request and the label copies.
+ */
+static void test_remote_write_label_index_budget(void)
+{
+    size_t unpack_bytes = 0;
+    ProtobufCAllocator allocator = {count_unpack_bytes, free_unpack_bytes, &unpack_bytes};
+    Prometheus__WriteRequest *write;
+    struct cmt *context = NULL;
+    cfl_sds_t payload;
+    size_t label_copies;
+    size_t lookup;
+    size_t budget;
+    int ret;
+
+    payload = generate_remote_write_many_labels_payload();
+    if (!TEST_CHECK(payload != NULL)) {
+        return;
+    }
+    write = prometheus__write_request__unpack(&allocator, cfl_sds_len(payload),
+                                              (const uint8_t *) payload);
+    if (!TEST_CHECK(write != NULL)) {
+        cfl_sds_destroy(payload);
+        return;
+    }
+    prometheus__write_request__free_unpacked(write, &allocator);
+
+    /* a key and a value per label, without their text */
+    label_copies = LABEL_INDEX_TEST_LABELS * 2 *
+                   (sizeof(struct cmt_map_label) + CFL_SDS_HEADER_SIZE + 1);
+    /* a table of two slots per label, each four words, and a value pointer */
+    lookup = LABEL_INDEX_TEST_LABELS * 2 * 4 * sizeof(size_t) +
+             LABEL_INDEX_TEST_LABELS * sizeof(char *);
+
+    budget = unpack_bytes + label_copies + lookup;
+    ret = cmt_decode_prometheus_remote_write_create_with_budget(
+              &context, payload, cfl_sds_len(payload), budget);
+    TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED);
+    TEST_MSG("ret=%d budget=%zu", ret, budget);
+    if (ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS) {
+        cmt_decode_prometheus_remote_write_destroy(context);
+        context = NULL;
+    }
+
+    /* the text of the labels and the metric itself fit in a few more KiB */
+    budget += 16384;
+    ret = cmt_decode_prometheus_remote_write_create_with_budget(
+              &context, payload, cfl_sds_len(payload), budget);
+    TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS);
+    TEST_MSG("ret=%d budget=%zu", ret, budget);
+    if (ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS) {
+        cmt_decode_prometheus_remote_write_destroy(context);
+    }
+
     cfl_sds_destroy(payload);
 }
 
@@ -1075,10 +1211,15 @@ static void test_remote_write_batches(void)
     int ret;
 
     payload = generate_remote_write_out_of_order_metadata_payload();
-    TEST_ASSERT(payload != NULL);
+    if (!TEST_CHECK(payload != NULL)) {
+        return;
+    }
     size = cfl_sds_len(payload);
     body = malloc(size * 8);
-    TEST_ASSERT(body != NULL);
+    if (!TEST_CHECK(body != NULL)) {
+        cfl_sds_destroy(payload);
+        return;
+    }
     for (i = 0; i < 8; i++) {
         memcpy(body + i * size, payload, size);
     }
@@ -1099,9 +1240,88 @@ static void test_remote_write_batches(void)
     cfl_sds_destroy(payload);
 }
 
+/* The envelope is checked before any batch is delivered */
+static void test_remote_write_batches_malformed(void)
+{
+    struct batch_counts counts = {0};
+    cfl_sds_t payload;
+    uint8_t *body;
+    size_t size;
+    int ret;
+
+    payload = generate_remote_write_out_of_order_metadata_payload();
+    if (!TEST_CHECK(payload != NULL)) {
+        return;
+    }
+    size = cfl_sds_len(payload);
+    /* room for a length prefix padded to six bytes */
+    body = malloc(size + 5);
+    if (!TEST_CHECK(body != NULL) || !TEST_CHECK(size > 8 && size < 16384)) {
+        free(body);
+        cfl_sds_destroy(payload);
+        return;
+    }
+
+    /* control: the complete request */
+    ret = cmt_decode_prometheus_remote_write_batches((uint8_t *) payload, size, 65536, 65536,
+                                                     count_batch, &counts);
+    TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS);
+    TEST_CHECK(counts.batches == 1 && counts.finals == 1);
+
+    /* the last field ends before its declared length */
+    memset(&counts, 0, sizeof(counts));
+    ret = cmt_decode_prometheus_remote_write_batches((uint8_t *) payload, size - 1, 65536, 65536,
+                                                     count_batch, &counts);
+    TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_UNPACK_ERROR);
+    TEST_CHECK(counts.batches == 0);
+
+    /* the input ends inside the length prefix of the first field */
+    memset(&counts, 0, sizeof(counts));
+    body[0] = payload[0];
+    body[1] = 0x80;
+    ret = cmt_decode_prometheus_remote_write_batches(body, 2, 65536, 65536,
+                                                     count_batch, &counts);
+    TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_UNPACK_ERROR);
+    TEST_CHECK(counts.batches == 0);
+
+    /*
+     * A single series whose length prefix is padded to six bytes: the value
+     * is right, the whole request decoder refuses the prefix and so does the
+     * batch one.
+     */
+    cfl_sds_destroy(payload);
+    payload = generate_remote_write_payload("zone", "west");
+    if (!TEST_CHECK(payload != NULL)) {
+        free(body);
+        return;
+    }
+    size = cfl_sds_len(payload);
+    if (TEST_CHECK(size > 2 && size - 2 < 128 && (uint8_t) payload[1] == size - 2)) {
+        body[0] = payload[0];
+        body[1] = payload[1] | 0x80;
+        body[2] = 0x80;
+        body[3] = 0x80;
+        body[4] = 0x80;
+        body[5] = 0x80;
+        body[6] = 0x00;
+        memcpy(body + 7, payload + 2, size - 2);
+
+        memset(&counts, 0, sizeof(counts));
+        ret = cmt_decode_prometheus_remote_write_batches(body, size + 5, 65536, 65536,
+                                                         count_batch, &counts);
+        TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_UNPACK_ERROR);
+        TEST_CHECK(counts.batches == 0);
+    }
+
+    free(body);
+    cfl_sds_destroy(payload);
+}
+
 TEST_LIST = {
     {"remote_write_batches", test_remote_write_batches},
+    {"remote_write_batches_malformed", test_remote_write_batches_malformed},
     {"remote_write_model_budget", test_remote_write_model_budget},
+    {"remote_write_label_index_budget", test_remote_write_label_index_budget},
     {"remote_write_unpack_budget", test_remote_write_unpack_budget},
     {"prometheus_remote_write", test_prometheus_remote_write},
     {"prometheus_remote_write_missing_label_name_rejected", test_prometheus_remote_write_missing_label_name_rejected},
