@@ -898,6 +898,15 @@ static int decode_metrics_entry(struct cmt *cmt,
         metric_namespace = "";
         metric_subsystem = "";
 
+        /* no model is built for the other types */
+        if (type != PROMETHEUS__METRIC_METADATA__METRIC_TYPE__COUNTER &&
+            type != PROMETHEUS__METRIC_METADATA__METRIC_TYPE__GAUGE &&
+            type != PROMETHEUS__METRIC_METADATA__METRIC_TYPE__UNKNOWN &&
+            type != PROMETHEUS__METRIC_METADATA__METRIC_TYPE__HISTOGRAM) {
+            result = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_UNSUPPORTED_METRIC_TYPE;
+            continue;
+        }
+
         /* a series that does not fit allocates no model: give back what
          * its reservation took before it failed */
         before = budget->remaining;
