@@ -840,6 +840,7 @@ static int decode_metrics_entry(struct cmt *cmt,
     void *instance;
     int   result;
     size_t hist_count;
+    size_t before;
     Prometheus__MetricMetadata             *metadata = NULL;
     Prometheus__MetricMetadata__MetricType  type;
     Prometheus__TimeSeries                 *ts = NULL;
@@ -897,7 +898,11 @@ static int decode_metrics_entry(struct cmt *cmt,
         metric_namespace = "";
         metric_subsystem = "";
 
+        /* a series that does not fit allocates no model: give back what
+         * its reservation took before it failed */
+        before = budget->remaining;
         if (!reserve_series(budget, ts, metric_name, metric_description)) {
+            budget->remaining = before;
             return CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED;
         }
 
