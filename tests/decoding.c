@@ -639,7 +639,18 @@ void test_prometheus_remote_write_metadata_matched_by_name()
     }
 }
 
+static cfl_sds_t generate_remote_write_metadata_samples_payload(
+                     Prometheus__MetricMetadata__MetricType type);
+
 static cfl_sds_t generate_remote_write_histogram_metadata_samples_payload()
+{
+    return generate_remote_write_metadata_samples_payload(
+               PROMETHEUS__METRIC_METADATA__METRIC_TYPE__HISTOGRAM);
+}
+
+/* A series of plain samples whose metadata declares the given type */
+static cfl_sds_t generate_remote_write_metadata_samples_payload(
+                     Prometheus__MetricMetadata__MetricType type)
 {
     Prometheus__WriteRequest request;
     Prometheus__MetricMetadata metadata;
@@ -660,8 +671,7 @@ static cfl_sds_t generate_remote_write_histogram_metadata_samples_payload()
     prometheus__label__init(&name_label);
     prometheus__sample__init(&sample);
 
-    /* histogram metadata for a series which only carries plain samples */
-    metadata.type = PROMETHEUS__METRIC_METADATA__METRIC_TYPE__HISTOGRAM;
+    metadata.type = type;
     metadata.metric_family_name = "foo";
     metadata.help = "h";
     metadata_list[0] = &metadata;
@@ -1185,6 +1195,7 @@ void test_statsd_malformed_lines()
 struct batch_counts {
     int batches;
     int finals;
+    int after_final;
     int gauges;
     int counters;
 };
@@ -1194,6 +1205,7 @@ static int count_batch(struct cmt *batch, int final, void *data)
     struct batch_counts *counts = data;
 
     counts->batches++;
+    counts->after_final += counts->finals;
     counts->finals += final;
     counts->gauges += cfl_list_size(&batch->gauges);
     counts->counters += cfl_list_size(&batch->counters);
@@ -1227,6 +1239,7 @@ static void test_remote_write_batches(void)
                                                      count_batch, &counts);
     TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS);
     TEST_CHECK(counts.finals == 1);
+    TEST_CHECK(counts.after_final == 0);
     TEST_CHECK(counts.batches >= 3);
     TEST_CHECK(counts.gauges == 8);
     TEST_CHECK(counts.counters == 8);
@@ -1313,13 +1326,137 @@ static void test_remote_write_batches_malformed(void)
         TEST_CHECK(counts.batches == 0);
     }
 
+    /* the same series behind a field key padded to six bytes */
+    body[0] = payload[0] | 0x80;
+    body[1] = 0x80;
+    body[2] = 0x80;
+    body[3] = 0x80;
+    body[4] = 0x80;
+    body[5] = 0x00;
+    memcpy(body + 6, payload + 1, size - 1);
+
+    memset(&counts, 0, sizeof(counts));
+    ret = cmt_decode_prometheus_remote_write_batches(body, size + 5, 65536, 65536,
+                                                     count_batch, &counts);
+    TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_UNPACK_ERROR);
+    TEST_CHECK(counts.batches == 0);
+
     free(body);
+    cfl_sds_destroy(payload);
+}
+
+/*
+ * A series that does not fit in the current batch is decoded again in the
+ * next one. The attempt that failed built no model, so the request budget
+ * only has to cover the two models and the protobuf storage of the three
+ * attempts.
+ */
+static void test_remote_write_batches_retry_budget(void)
+{
+    size_t series_bytes = 0;
+    ProtobufCAllocator allocator = {count_unpack_bytes, free_unpack_bytes, &series_bytes};
+    struct batch_counts counts = {0};
+    Prometheus__TimeSeries *series;
+    cfl_sds_t payload;
+    uint8_t *body;
+    size_t single;
+    size_t size;
+    int ret;
+
+    payload = generate_remote_write_payload("zone", "west");
+    if (!TEST_CHECK(payload != NULL)) {
+        return;
+    }
+    size = cfl_sds_len(payload);
+    body = malloc(size * 2);
+    if (!TEST_CHECK(body != NULL) ||
+        !TEST_CHECK(size > 2 && size - 2 < 128 && (uint8_t) payload[1] == size - 2)) {
+        free(body);
+        cfl_sds_destroy(payload);
+        return;
+    }
+    memcpy(body, payload, size);
+    memcpy(body + size, payload, size);
+
+    /* protobuf storage of one series */
+    series = prometheus__time_series__unpack(&allocator, size - 2,
+                                             (const uint8_t *) payload + 2);
+    if (!TEST_CHECK(series != NULL)) {
+        free(body);
+        cfl_sds_destroy(payload);
+        return;
+    }
+    prometheus__time_series__free_unpacked(series, &allocator);
+
+    /* smallest budget that decodes one series: its protobuf storage and model */
+    ret = CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED;
+    for (single = series_bytes; single < 65536; single++) {
+        memset(&counts, 0, sizeof(counts));
+        ret = cmt_decode_prometheus_remote_write_batches((uint8_t *) payload, size,
+                                                         single, single,
+                                                         count_batch, &counts);
+        if (ret != CMT_DECODE_PROMETHEUS_REMOTE_WRITE_BUDGET_EXCEEDED) {
+            break;
+        }
+    }
+    if (TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS) &&
+        TEST_CHECK(single > series_bytes)) {
+        /* the second series is unpacked in the first batch, one byte short
+         * of its model */
+        memset(&counts, 0, sizeof(counts));
+        ret = cmt_decode_prometheus_remote_write_batches(body, size * 2,
+                                                         single * 2 - 1,
+                                                         single * 2 + series_bytes,
+                                                         count_batch, &counts);
+        TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_SUCCESS);
+        TEST_MSG("ret=%d single=%zu series_bytes=%zu", ret, single, series_bytes);
+        TEST_CHECK(counts.batches == 2);
+        TEST_CHECK(counts.finals == 1 && counts.after_final == 0);
+        TEST_CHECK(counts.gauges == 2);
+    }
+
+    free(body);
+    cfl_sds_destroy(payload);
+}
+
+/* A series of a type that is not decoded takes no model budget */
+static void test_remote_write_unsupported_type_budget(void)
+{
+    size_t unpack_bytes = 0;
+    ProtobufCAllocator allocator = {count_unpack_bytes, free_unpack_bytes, &unpack_bytes};
+    Prometheus__WriteRequest *write;
+    struct cmt *context = NULL;
+    cfl_sds_t payload;
+    int ret;
+
+    payload = generate_remote_write_metadata_samples_payload(
+                  PROMETHEUS__METRIC_METADATA__METRIC_TYPE__SUMMARY);
+    if (!TEST_CHECK(payload != NULL)) {
+        return;
+    }
+    write = prometheus__write_request__unpack(&allocator, cfl_sds_len(payload),
+                                              (const uint8_t *) payload);
+    if (!TEST_CHECK(write != NULL)) {
+        cfl_sds_destroy(payload);
+        return;
+    }
+    prometheus__write_request__free_unpacked(write, &allocator);
+
+    /* room for the request and the metadata index, not for a metric */
+    ret = cmt_decode_prometheus_remote_write_create_with_budget(
+              &context, payload, cfl_sds_len(payload), unpack_bytes + 64);
+    TEST_CHECK(ret == CMT_DECODE_PROMETHEUS_REMOTE_WRITE_DECODE_ERROR);
+    TEST_MSG("ret=%d", ret);
+    TEST_CHECK(context == NULL);
+
     cfl_sds_destroy(payload);
 }
 
 TEST_LIST = {
     {"remote_write_batches", test_remote_write_batches},
     {"remote_write_batches_malformed", test_remote_write_batches_malformed},
+    {"remote_write_batches_retry_budget", test_remote_write_batches_retry_budget},
+    {"remote_write_unsupported_type_budget", test_remote_write_unsupported_type_budget},
     {"remote_write_model_budget", test_remote_write_model_budget},
     {"remote_write_label_index_budget", test_remote_write_label_index_budget},
     {"remote_write_unpack_budget", test_remote_write_unpack_budget},
