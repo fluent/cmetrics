@@ -1034,6 +1034,9 @@ struct wire_field {
     size_t size;
 };
 
+/* protobuf-c reads a length prefix of at most five bytes and INT_MAX */
+#define WIRE_LENGTH_PREFIX_MAX_BYTES 5
+
 static int read_varint(const uint8_t **pos, const uint8_t *end, uint64_t *out)
 {
     unsigned shift;
@@ -1056,6 +1059,7 @@ static int read_varint(const uint8_t **pos, const uint8_t *end, uint64_t *out)
 
 static int next_field(const uint8_t **pos, const uint8_t *end, struct wire_field *field)
 {
+    const uint8_t *prefix;
     uint64_t key;
     uint64_t size;
     uint64_t value;
@@ -1078,7 +1082,10 @@ static int next_field(const uint8_t **pos, const uint8_t *end, struct wire_field
         size = 8;
         break;
     case 2:
-        if (read_varint(pos, end, &size)) {
+        prefix = *pos;
+        if (read_varint(pos, end, &size) ||
+            (size_t) (*pos - prefix) > WIRE_LENGTH_PREFIX_MAX_BYTES ||
+            size > INT_MAX) {
             return -1;
         }
         break;
