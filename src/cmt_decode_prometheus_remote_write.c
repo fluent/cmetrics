@@ -710,7 +710,8 @@ static int decode_histogram_entry(struct cmt *cmt,
 
 /* Reserve the model storage before calling the metric constructors. The map
  * owns its keys once per series and each point owns a copy of its values.
- * Count duplicate keys conservatively and include temporary label indexes.
+ * Count duplicate keys conservatively. resolve_labels() runs once per series
+ * on a map without keys: include its label index and its values array.
  */
 static int reserve_series(struct decode_budget *budget, Prometheus__TimeSeries *ts,
                           const char *name, const char *description)
@@ -727,6 +728,7 @@ static int reserve_series(struct decode_budget *budget, Prometheus__TimeSeries *
     Prometheus__Label *label;
     size_t points;
     size_t buckets;
+    size_t capacity;
     size_t i;
 
     /* Empty namespace/subsystem, name, description, and fqname (resized once). */
@@ -757,11 +759,24 @@ static int reserve_series(struct decode_budget *budget, Prometheus__TimeSeries *
         return 0;
     }
 
+    if (points != 0 && ts->n_labels != 0) {
+        capacity = cmt_label_index_reserved_capacity(NULL, ts->n_labels);
+        if (capacity == 0) {
+            budget->exceeded = 1;
+            return 0;
+        }
+
+        if (!reserve_bytes(budget, capacity, sizeof(struct cmt_label_index_entry)) ||
+            !reserve_bytes(budget, ts->n_labels, sizeof(char *))) {
+            return 0;
+        }
+    }
+
     for (i = 0; points != 0 && i < ts->n_labels; i++) {
         label = ts->labels[i];
         if (!reserve_bytes(budget, 1, label_bytes) ||
             !reserve_bytes(budget, 1, label->name ? strlen(label->name) : 0) ||
-            !reserve_bytes(budget, points, label_bytes + 2 * sizeof(void *)) ||
+            !reserve_bytes(budget, points, label_bytes) ||
             !reserve_bytes(budget, points, label->value ? strlen(label->value) : 0)) {
             return 0;
         }
