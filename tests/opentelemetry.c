@@ -2610,6 +2610,7 @@ static void test_opentelemetry_data_point_new_key_per_point(void)
     struct cfl_list result_list;
     cfl_sds_t       payload;
     uint64_t        started;
+    uint64_t        ended;
     uint64_t        elapsed;
     size_t          point_count;
     size_t          offset;
@@ -2630,7 +2631,9 @@ static void test_opentelemetry_data_point_new_key_per_point(void)
     started = cfl_time_now();
     ret = cmt_decode_opentelemetry_create(&result_list, payload,
                                           cfl_sds_len(payload), &offset);
-    elapsed = cfl_time_now() - started;
+    ended = cfl_time_now();
+    /* the wall clock can be set back while the decoder runs */
+    elapsed = ended > started ? ended - started : 0;
 
     TEST_CHECK(ret == CMT_DECODE_OPENTELEMETRY_LABEL_LIMIT_ERROR);
     TEST_MSG("ret=%d", ret);
@@ -4783,7 +4786,10 @@ static void test_resource_expansion_budget(void)
         value.string_value = extra == 0 ? "v" : "vv";
         size = protobuf_c_message_get_packed_size(&request.base);
         buffer = malloc(size);
-        TEST_ASSERT(buffer != NULL);
+        if (!TEST_CHECK(buffer != NULL)) {
+            free(url);
+            return;
+        }
         protobuf_c_message_pack(&request.base, (unsigned char *) buffer);
         offset = 0;
         result = cmt_decode_opentelemetry_create(&contexts, buffer, size, &offset);
