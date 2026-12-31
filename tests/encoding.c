@@ -2049,6 +2049,23 @@ void test_prometheus_remote_write_extra_label_value()
     cmt_destroy(cmt);
 }
 
+void test_encode_null_output_args(void)
+{
+    struct cmt *cmt;
+    char *buf = NULL;
+    size_t sz = 0;
+
+    cmt = cmt_create();
+    TEST_ASSERT(cmt != NULL);
+
+    TEST_CHECK(cmt_encode_msgpack_create(cmt, NULL, &sz) != 0);
+    TEST_CHECK(cmt_encode_msgpack_create(cmt, &buf, NULL) != 0);
+    TEST_CHECK(cmt_encode_cloudwatch_emf_create(cmt, NULL, &sz, 0) != 0);
+    TEST_CHECK(cmt_encode_cloudwatch_emf_create(cmt, &buf, NULL, 0) != 0);
+
+    cmt_destroy(cmt);
+}
+
 TEST_LIST = {
     {"cmt_msgpack_cleanup_on_error",   test_cmt_to_msgpack_cleanup_on_error},
     {"cmt_msgpack_rejects_malformed_fields", test_cmt_msgpack_rejects_malformed_fields},
@@ -2076,6 +2093,7 @@ TEST_LIST = {
     {"text",                           test_text},
     {"influx",                         test_influx},
     {"influx_without_namespaces",      test_influx_without_namespaces},
+    {"encode_null_output_args",        test_encode_null_output_args},
     {"splunk_hec",                     test_splunk_hec},
     {"splunk_hec_floating_point",      test_splunk_hec_floating_point},
     {"splunk_hec_histogram",           test_splunk_hec_histogram},
