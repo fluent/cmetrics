@@ -106,11 +106,12 @@ samples:
 ;
 
 sample:
-    IDENTIFIER { 
-        if (parse_metric_name(context, $1)) {
+    IDENTIFIER {
+        cfl_sds_t metric_name = $1;
+        $1 = NULL;
+        if (parse_metric_name(context, metric_name)) {
             YYABORT;
         }
-        $1 = NULL;
         if (sample_start(context)) {
             YYABORT;
         }

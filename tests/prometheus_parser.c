@@ -2124,6 +2124,16 @@ void test_finish_metric_error_before_help(void)
     ret = cmt_decode_prometheus_create(&cmt, input, strlen(input), &opts);
     TEST_CHECK(ret != CMT_DECODE_PROMETHEUS_SUCCESS);
     TEST_CHECK(cmt == NULL);
+
+    /* Also cover direct transition to next sample (mid-rule YYABORT) */
+    const char *input2 =
+        "# TYPE my_hist histogram\n"
+        "my_hist_bucket{le=\"bad\"} 1\n"
+        "next_metric 1\n";
+    cmt = NULL;
+    ret = cmt_decode_prometheus_create(&cmt, input2, strlen(input2), &opts);
+    TEST_CHECK(ret != CMT_DECODE_PROMETHEUS_SUCCESS);
+    TEST_CHECK(cmt == NULL);
 }
 
 TEST_LIST = {
