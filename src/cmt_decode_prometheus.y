@@ -67,6 +67,7 @@ header:
 help:
     HELP METRIC_DOC {
         if (parse_metric_name(context, $1)) {
+            cfl_sds_destroy($2);
             YYABORT;
         }
         if (context->metric.docstring) {
